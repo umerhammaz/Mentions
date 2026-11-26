@@ -106,31 +106,7 @@ const routeScreen = {
     const controlsSlot = h("div", { class: "cmds__controls" });
     const bodySlot = h("div");
 
-    const importInput = h("input", {
-      type: "file",
-      accept: "application/json",
-      hidden: true,
-      onchange: async (e) => {
-        const file = e.target.files?.[0];
-        e.target.value = "";
-        if (!file) return;
-        try {
-          const text = await file.text();
-          const bundle = JSON.parse(text);
-          await request("/api/commands/import", { method: "POST", body: bundle });
-          const data = await request("/api/commands?view=summary");
-          commandBodyCache.clear();
-          if (Array.isArray(data?.commands)) set("commands", data.commands);
-          rerender();
-          toast({ message: "Commands imported." });
-          announce("Commands imported.");
-        } catch {
-          toast({ message: "Import failed — file didn't validate." });
-        }
-      },
-    });
-
-    container.append(headSlot, sandboxSlot, controlsSlot, bodySlot, importInput);
+    container.append(headSlot, sandboxSlot, controlsSlot, bodySlot);
     root.replaceChildren(container);
 
     let searchInputEl = null;
@@ -201,11 +177,6 @@ const routeScreen = {
               if (showSandbox) sandboxArea?.focus();
             },
           }, showSandbox ? "Hide test box" : "Test commands"),
-          h("button", {
-            class: "btn",
-            type: "button",
-            onClick: () => importInput.click(),
-          }, "Import JSON"),
           h("a", { class: "btn btn--primary", href: "/commands/new" }, "New command")
         )
       );
@@ -711,8 +682,7 @@ const routeScreen = {
             ),
             h("div", { class: "empty__example" }, h("strong", null, "@sig"), " → Best regards,\nAyesha Khan · Product"),
             h("div", { class: "empty__actions" },
-              h("a", { class: "btn btn--primary", href: "/commands/new" }, "Create your first command"),
-              h("button", { class: "btn", type: "button", onClick: () => importInput.click() }, "Import JSON")
+              h("a", { class: "btn btn--primary", href: "/commands/new" }, "Create your first command")
             )
           )
         );
