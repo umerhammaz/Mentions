@@ -719,7 +719,7 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
             Err(msg) => {
                 let status = if msg.starts_with("Rate limited") {
                     429
-                } else if msg.contains("5,000") || msg.starts_with("No text") || msg.starts_with("Invalid") {
+                } else if msg.contains("characters") || msg.starts_with("No text") || msg.starts_with("Invalid") {
                     422
                 } else {
                     502

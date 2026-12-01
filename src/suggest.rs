@@ -1570,7 +1570,7 @@ pub unsafe fn probe_focused_selection(
     const UIA_COMBOBOX_CONTROL_TYPE: i32 = 50003;
     const UIA_EDIT_CONTROL_TYPE: i32 = 50004;
     const UIA_DOCUMENT_CONTROL_TYPE: i32 = 50030;
-    const MAX_UIA_SELECTION_CHARS: i32 = 5002;
+    const MAX_UIA_SELECTION_CHARS: i32 = 30002;
 
     let mut out = FocusSelectionProbe::default();
     if target_hwnd == 0 {

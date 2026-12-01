@@ -11,7 +11,12 @@ use std::time::{Duration, Instant};
 
 const TRANSLATE_HOST: &str = "google-translate-api-ruddy.vercel.app";
 const TRANSLATE_PATH: &str = "/api/translate";
-const MAX_TRANSLATE_UTF16: usize = 5000;
+const MAX_SINGLE_CHUNK_UTF16: usize = 5000;
+const TARGET_CHUNK_UTF16: usize = 4500;
+const HARD_CHUNK_SPLIT_UTF16: usize = 4850;
+const MIN_CHUNK_SPLIT_UTF16: usize = 1800;
+const MAX_TOTAL_TRANSLATE_UTF16: usize = 30_000;
+const MULTI_CHUNK_PACE_MS: u64 = 50;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const LRU_MAX_ENTRIES: usize = 64;
 const LRU_MAX_BYTES: usize = 512 * 1024;
@@ -395,33 +400,140 @@ fn sanitize_translation(source_core: &str, raw_translated: &str) -> String {
     out
 }
 
-pub fn translate_text_sync(text: &str, from: &str, to: &str) -> Result<TranslateResult, String> {
-    let started = Instant::now();
-    let (leading, core, trailing) = split_whitespace_frame(text);
-    if core.is_empty() {
-        return Err("No text to translate".to_string());
-    }
-    if core.encode_utf16().count() > MAX_TRANSLATE_UTF16 {
-        return Err("Selected text exceeds 5,000 characters".to_string());
-    }
-    if !is_valid_lang_code(from) || !is_valid_lang_code(to) {
-        return Err("Invalid language code".to_string());
+fn is_sentence_terminator(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '!' | '?' | '\u{0964}' | '\u{0965}' | '\u{06D4}' | '\u{061F}' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}'
+    )
+}
+
+fn is_clause_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | ';' | ':' | '\u{060C}' | '\u{061B}' | '\u{2014}' | '\u{3001}' | '\u{FF0C}' | '\u{FF1B}' | '\u{FF1A}'
+    )
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    let u = ch as u32;
+    matches!(
+        u,
+        0x0300..=0x036F
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x200C..=0x200D
+            | 0xFE00..=0xFE0F
+    )
+}
+
+fn split_into_chunks(core: &str) -> Vec<(&str, &str)> {
+    if core.encode_utf16().count() <= MAX_SINGLE_CHUNK_UTF16 {
+        return vec![(core, "")];
     }
 
+    let mut out = Vec::new();
+    let mut rem = core;
+
+    while !rem.is_empty() {
+        let mut utf16_len = 0usize;
+        let mut fits_whole = true;
+        let mut best_para: Option<usize> = None;
+        let mut best_line: Option<usize> = None;
+        let mut best_sent: Option<usize> = None;
+        let mut best_clause: Option<usize> = None;
+        let mut best_space: Option<usize> = None;
+        let mut last_safe_char = 0usize;
+        let mut last_any_char = 0usize;
+        let mut prev = '\0';
+
+        for (idx, ch) in rem.char_indices() {
+            let ch_utf16 = ch.len_utf16();
+            if idx > 0 {
+                last_any_char = idx;
+                if !is_combining_mark(ch) {
+                    last_safe_char = idx;
+                }
+                if utf16_len >= MIN_CHUNK_SPLIT_UTF16 {
+                    let prefix = &rem[..idx];
+                    if prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n") {
+                        best_para = Some(idx);
+                    }
+                    if prev == '\n' {
+                        best_line = Some(idx);
+                    }
+                    if is_sentence_terminator(prev)
+                        && (ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '\u{201D}' | '\u{2019}'))
+                    {
+                        best_sent = Some(idx);
+                    }
+                    if is_clause_punct(prev) && ch.is_whitespace() {
+                        best_clause = Some(idx);
+                    }
+                    if ch.is_whitespace() && !prev.is_whitespace() {
+                        best_space = Some(idx);
+                    }
+                }
+                if utf16_len >= TARGET_CHUNK_UTF16 && (best_para.is_some() || best_line.is_some() || best_sent.is_some()) {
+                    fits_whole = false;
+                    break;
+                }
+                if utf16_len + ch_utf16 > HARD_CHUNK_SPLIT_UTF16 {
+                    fits_whole = false;
+                    break;
+                }
+            }
+            utf16_len += ch_utf16;
+            prev = ch;
+        }
+
+        if fits_whole && utf16_len <= MAX_SINGLE_CHUNK_UTF16 {
+            out.push((rem, ""));
+            break;
+        }
+
+        let fallback_char = if last_safe_char > 0 { last_safe_char } else { last_any_char };
+        let split_at = best_para
+            .or(best_line)
+            .or(best_sent)
+            .or(best_clause)
+            .or(best_space)
+            .unwrap_or(fallback_char);
+
+        if split_at == 0 {
+            out.push((rem, ""));
+            break;
+        }
+
+        let raw_piece = &rem[..split_at];
+        let piece_core = raw_piece.trim_end();
+        let after = &rem[split_at..];
+        let after_trimmed = after.trim_start();
+        let leading_in_after = after.len() - after_trimmed.len();
+        let sep = &rem[piece_core.len()..split_at + leading_in_after];
+
+        if !piece_core.is_empty() {
+            out.push((piece_core, sep));
+        }
+        rem = after_trimmed;
+    }
+
+    out
+}
+
+fn translate_single_chunk(
+    chunk_core: &str,
+    from: &str,
+    to: &str,
+) -> Result<(String, String, String, bool), String> {
     if let Some(cache_cell) = CACHE.get() {
         if let Ok(mut cache) = cache_cell.lock() {
-            if let Some((cached_core, detected_from)) = cache.get(from, to, core) {
-                let mut full = String::with_capacity(leading.len() + cached_core.len() + trailing.len());
-                full.push_str(leading);
-                full.push_str(&cached_core);
-                full.push_str(trailing);
-                return Ok(TranslateResult {
-                    translated_text: full,
-                    from: detected_from,
-                    to: to.to_string(),
-                    cached: true,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                });
+            if let Some((cached_core, detected_from)) = cache.get(from, to, chunk_core) {
+                return Ok((cached_core, detected_from, to.to_string(), true));
             }
         }
     }
@@ -436,27 +548,94 @@ pub fn translate_text_sync(text: &str, from: &str, to: &str) -> Result<Translate
         }
     }
 
-    let (raw_translated, detected_from, detected_to) = call_translate_api_with_retry(core, from, to)?;
-    let clean_core = sanitize_translation(core, &raw_translated);
+    let (raw_translated, detected_from, detected_to) =
+        call_translate_api_with_retry(chunk_core, from, to)?;
+    let clean_core = sanitize_translation(chunk_core, &raw_translated);
 
     if let Some(cache_cell) = CACHE.get() {
         if let Ok(mut cache) = cache_cell.lock() {
-            cache.insert(from, to, core, &clean_core, &detected_from);
+            cache.insert(from, to, chunk_core, &clean_core, &detected_from);
         }
     }
 
-    let mut full = String::with_capacity(leading.len() + clean_core.len() + trailing.len());
-    full.push_str(leading);
-    full.push_str(&clean_core);
-    full.push_str(trailing);
+    Ok((clean_core, detected_from, detected_to, false))
+}
+
+fn translate_text_with_progress<F>(
+    text: &str,
+    from: &str,
+    to: &str,
+    mut on_chunk: F,
+) -> Result<TranslateResult, String>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    let started = Instant::now();
+    let (leading, core, trailing) = split_whitespace_frame(text);
+    if core.is_empty() {
+        return Err("No text to translate".to_string());
+    }
+    let total_utf16 = core.encode_utf16().count();
+    if total_utf16 > MAX_TOTAL_TRANSLATE_UTF16 {
+        return Err("Selected text exceeds 30,000 characters".to_string());
+    }
+    if !is_valid_lang_code(from) || !is_valid_lang_code(to) {
+        return Err("Invalid language code".to_string());
+    }
+
+    let chunks = split_into_chunks(core);
+    let total_chunks = chunks.len();
+    let mut assembled = String::with_capacity(text.len() + 64);
+    assembled.push_str(leading);
+
+    let mut first_from: Option<String> = None;
+    let mut final_to = to.to_string();
+    let mut all_cached = true;
+    let mut uncached_calls = 0usize;
+
+    for (idx, (chunk_core, sep)) in chunks.iter().enumerate() {
+        if !on_chunk(idx + 1, total_chunks) {
+            return Err("Translation canceled".to_string());
+        }
+        if uncached_calls >= 2 {
+            thread::sleep(Duration::from_millis(MULTI_CHUNK_PACE_MS));
+        }
+        let (clean_chunk, det_from, det_to, cached) =
+            translate_single_chunk(chunk_core, from, to)?;
+        if !cached {
+            all_cached = false;
+            uncached_calls += 1;
+        }
+        if first_from.is_none() {
+            first_from = Some(det_from);
+            final_to = det_to;
+        }
+        assembled.push_str(&clean_chunk);
+        if !sep.is_empty() {
+            assembled.push_str(sep);
+        } else if idx + 1 < total_chunks
+            && chunk_core
+                .chars()
+                .last()
+                .is_some_and(|c| is_sentence_terminator(c) || is_clause_punct(c))
+        {
+            assembled.push(' ');
+        }
+    }
+
+    assembled.push_str(trailing);
 
     Ok(TranslateResult {
-        translated_text: full,
-        from: detected_from,
-        to: detected_to,
-        cached: false,
+        translated_text: assembled,
+        from: first_from.unwrap_or_else(|| from.to_string()),
+        to: final_to,
+        cached: all_cached,
         latency_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+pub fn translate_text_sync(text: &str, from: &str, to: &str) -> Result<TranslateResult, String> {
+    translate_text_with_progress(text, from, to, |_, _| true)
 }
 
 fn call_translate_api_with_retry(
@@ -952,11 +1131,11 @@ unsafe fn process_translate_job(job: TranslateJob) {
         return;
     }
 
-    if core.encode_utf16().count() > MAX_TRANSLATE_UTF16 {
+    if core.encode_utf16().count() > MAX_TOTAL_TRANSLATE_UTF16 {
         restore_if_captured(original_snapshot, seq_after_copy);
         if show_feedback && is_job_current(job.id) {
             suggest::show_translate_pill(
-                "Selection exceeds 5,000 characters",
+                "Selection exceeds 30,000 characters",
                 job.target_hwnd,
                 job.last_click,
                 probe.anchor,
@@ -975,12 +1154,26 @@ unsafe fn process_translate_job(job: TranslateJob) {
         suggest::show_translate_loading_delayed(job.id, job.target_hwnd, job.last_click, probe.anchor);
     }
 
-    let result = match translate_text_sync(&raw_text, "auto", &target_lang) {
+    let result = match translate_text_with_progress(&raw_text, "auto", &target_lang, |idx, total| {
+        if !is_job_current(job.id) || hook::input_generation() != job.input_gen {
+            return false;
+        }
+        if show_feedback && total > 1 {
+            suggest::show_translate_pill(
+                &format!("Translating ({}/{})...", idx, total),
+                job.target_hwnd,
+                job.last_click,
+                probe.anchor,
+                0,
+            );
+        }
+        true
+    }) {
         Ok(r) => r,
         Err(err_msg) => {
             suggest::hide_translate_overlay();
             restore_if_captured(original_snapshot, seq_after_copy);
-            if show_feedback && is_job_current(job.id) {
+            if show_feedback && is_job_current(job.id) && err_msg != "Translation canceled" {
                 suggest::show_translate_pill(
                     &err_msg,
                     job.target_hwnd,

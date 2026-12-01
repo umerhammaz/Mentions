@@ -302,7 +302,7 @@ const MAX_IMAGE_FORMAT_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(windows)]
-const MAX_CAPTURE_CLIPBOARD_BYTES: usize = 64 * 1024;
+const MAX_CAPTURE_CLIPBOARD_BYTES: usize = 128 * 1024;
 #[cfg(windows)]
 const BACKSPACE_SETTLE_MS: u64 = 30;
 #[cfg(windows)]
@@ -345,7 +345,7 @@ unsafe fn finish_clipboard_restore(
         GetClipboardSequenceNumber, GetOpenClipboardWindow,
     };
 
-    let extra_ms = ((text_len / 2000).min(5) as u64) * 50;
+    let extra_ms = ((text_len / 2000).min(10) as u64) * 50;
     let floor = Duration::from_millis(RESTORE_BASE_MS + extra_ms);
     if wait_cancelable(queue, owner_hwnd, seq_id, seq_after_set, floor) {
         return;
@@ -1329,7 +1329,7 @@ unsafe fn read_clipboard_unicode_text(
     }
     if size > MAX_CAPTURE_CLIPBOARD_BYTES {
         CloseClipboard();
-        return Err("Selection exceeds 5,000 characters".to_string());
+        return Err("Selection exceeds 30,000 characters".to_string());
     }
 
     let ptr = GlobalLock(handle) as *const u16;
