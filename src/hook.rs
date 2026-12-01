@@ -1,6 +1,8 @@
 use crate::injector::{self, SELF_STAMP};
 use crate::store::{compact_preview, AppState};
 use crate::suggest::{self, SuggestItem, SuggestRequest};
+use crate::translate::{self, ParsedShortcut};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone)]
@@ -19,10 +21,22 @@ struct HookSnapshot {
     injection_fallback: String,
     suggest_popup: bool,
     suggest_accept_key: String,
+    translate_enabled: bool,
+    translate_shortcut: Option<ParsedShortcut>,
     commands: Vec<HookCommand>,
 }
 
 static HOOK_SNAPSHOT: OnceLock<Mutex<Arc<HookSnapshot>>> = OnceLock::new();
+static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static RECORDING_SHORTCUT: AtomicBool = AtomicBool::new(false);
+
+pub fn input_generation() -> u64 {
+    INPUT_GENERATION.load(Ordering::Acquire)
+}
+
+pub fn set_recording_shortcut(active: bool) {
+    RECORDING_SHORTCUT.store(active, Ordering::Release);
+}
 
 pub fn start_hook_engine(state: Arc<Mutex<AppState>>) {
     {
@@ -57,6 +71,8 @@ pub fn refresh_hook_snapshot(state: &AppState) {
         injection_fallback: state.settings.injection_fallback.clone(),
         suggest_popup: state.settings.suggest_popup,
         suggest_accept_key: state.settings.suggest_accept_key.clone(),
+        translate_enabled: state.settings.translate_enabled,
+        translate_shortcut: translate::parse_shortcut(&state.settings.translate_shortcut),
         commands,
     });
 
@@ -164,6 +180,9 @@ fn run_windows_ear_loop() {
         WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
+    const LLKHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
+    const DOUBLE_COPY_WINDOW_MS: u128 = 380;
+
     struct HookTrack {
         buffer: String,
         last_hwnd: isize,
@@ -171,6 +190,7 @@ fn run_windows_ear_loop() {
         prev_was_word_char: bool,
         word_id: u64,
         last_click: Option<(isize, i32, i32)>,
+        last_ctrl_c: Option<(isize, std::time::Instant)>,
     }
 
     thread_local! {
@@ -181,6 +201,7 @@ fn run_windows_ear_loop() {
             prev_was_word_char: false,
             word_id: 0,
             last_click: None,
+            last_ctrl_c: None,
         });
     }
 
@@ -230,7 +251,9 @@ fn run_windows_ear_loop() {
         }
 
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        if kb.dwExtraInfo == SELF_STAMP || (kb.flags & LLKHF_INJECTED) != 0 {
+        if kb.dwExtraInfo == SELF_STAMP
+            || (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+        {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
@@ -269,11 +292,24 @@ fn run_windows_ear_loop() {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
+        let gen = INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
         let cur_hwnd = GetForegroundWindow() as isize;
 
         let swallow = TRACK.with(|cell| {
             let mut t = cell.borrow_mut();
             t.swallowed_vk = None;
+
+            if suggest::is_translate_popup_visible() {
+                if suggest::handle_translate_popup_key(vk) {
+                    t.swallowed_vk = Some(vk);
+                    return true;
+                }
+                suggest::hide_translate_overlay();
+            }
+
+            if vk == 0x1B && translate::is_busy() {
+                translate::cancel_active_translation();
+            }
 
             if t.word_id != 0 && t.word_id != suggest::current_word_id() {
                 t.buffer.clear();
@@ -286,12 +322,7 @@ fn run_windows_ear_loop() {
                 t.last_hwnd = cur_hwnd;
                 t.prev_was_word_char = false;
                 t.last_click = None;
-            }
-
-            if is_ctrl_or_alt_pressed() {
-                reset_word(&mut t);
-                t.prev_was_word_char = false;
-                return false;
+                t.last_ctrl_c = None;
             }
 
             let snap = HOOK_SNAPSHOT
@@ -302,6 +333,74 @@ fn run_windows_ear_loop() {
                 reset_word(&mut t);
                 return false;
             };
+
+            if !snap.paused
+                && snap.translate_enabled
+                && !RECORDING_SHORTCUT.load(Ordering::Acquire)
+            {
+                if let Some(shortcut) = snap.translate_shortcut {
+                    let (ctrl, alt, shift, win) = read_modifier_state();
+                    match shortcut {
+                        ParsedShortcut::Chord {
+                            ctrl: c,
+                            alt: a,
+                            shift: s,
+                            win: w,
+                            vk: target_vk,
+                        } if vk == target_vk
+                            && ctrl == c
+                            && alt == a
+                            && shift == s
+                            && win == w =>
+                        {
+                            reset_word(&mut t);
+                            t.prev_was_word_char = false;
+                            t.swallowed_vk = Some(vk);
+                            if alt {
+                                send_alt_menu_mask();
+                            }
+                            translate::trigger_translate_selection(
+                                cur_hwnd,
+                                t.last_click,
+                                gen,
+                                false,
+                            );
+                            return true;
+                        }
+                        ParsedShortcut::DoubleCtrlC
+                            if vk == 0x43 && ctrl && !alt && !shift && !win =>
+                        {
+                            let now = std::time::Instant::now();
+                            let is_second = t.last_ctrl_c.is_some_and(|(h, ts)| {
+                                h == cur_hwnd && now.duration_since(ts).as_millis() <= DOUBLE_COPY_WINDOW_MS
+                            });
+                            if is_second {
+                                t.last_ctrl_c = None;
+                                reset_word(&mut t);
+                                t.prev_was_word_char = false;
+                                t.swallowed_vk = Some(vk);
+                                translate::trigger_translate_selection(
+                                    cur_hwnd,
+                                    t.last_click,
+                                    gen,
+                                    true,
+                                );
+                                return true;
+                            }
+                            t.last_ctrl_c = Some((cur_hwnd, now));
+                        }
+                        _ => {
+                            t.last_ctrl_c = None;
+                        }
+                    }
+                }
+            }
+
+            if is_ctrl_or_alt_pressed() {
+                reset_word(&mut t);
+                t.prev_was_word_char = false;
+                return false;
+            }
 
             if snap.paused {
                 reset_word(&mut t);
@@ -443,6 +542,7 @@ fn run_windows_ear_loop() {
             if wparam == WM_LBUTTONDOWN as usize && suggest::is_cursor_inside_popup() {
                 return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
             }
+            INPUT_GENERATION.fetch_add(1, Ordering::AcqRel);
             let cur_hwnd = GetForegroundWindow() as isize;
             let mut pt = POINT { x: 0, y: 0 };
             let has_pt = GetCursorPos(&mut pt) != 0;
@@ -451,11 +551,13 @@ fn run_windows_ear_loop() {
                 t.buffer.clear();
                 t.prev_was_word_char = false;
                 t.word_id = suggest::next_word_id();
+                t.last_ctrl_c = None;
                 if wparam == WM_LBUTTONDOWN as usize && has_pt && cur_hwnd != 0 {
                     t.last_click = Some((cur_hwnd, pt.x, pt.y));
                 }
             });
             suggest::hide_popup();
+            suggest::hide_translate_overlay();
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
@@ -489,12 +591,64 @@ fn is_modifier_vk(vk: u32) -> bool {
 }
 
 #[cfg(windows)]
-unsafe fn is_ctrl_or_alt_pressed() -> bool {
+unsafe fn read_modifier_state() -> (bool, bool, bool, bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     let down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
-    down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN)
+    (
+        down(VK_CONTROL),
+        down(VK_MENU),
+        down(VK_SHIFT),
+        down(VK_LWIN) || down(VK_RWIN),
+    )
+}
+
+#[cfg(windows)]
+unsafe fn is_ctrl_or_alt_pressed() -> bool {
+    let (ctrl, alt, _, win) = read_modifier_state();
+    ctrl || alt || win
+}
+
+#[cfg(windows)]
+unsafe fn send_alt_menu_mask() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+
+    // Unassigned VK masks Alt keyup so Windows does not activate the foreground menu bar.
+    const VK_ALT_MASK: u16 = 0xE8;
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_ALT_MASK,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: SELF_STAMP,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_ALT_MASK,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: SELF_STAMP,
+                },
+            },
+        },
+    ];
+    SendInput(
+        inputs.len() as u32,
+        inputs.as_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
 }
 
 #[cfg(windows)]

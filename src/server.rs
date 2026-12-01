@@ -569,6 +569,53 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         if let Some(au) = body.get("autoUpdate").and_then(|v| v.as_bool()) {
             s.settings.auto_update = au;
         }
+        if let Some(te) = body.get("translateEnabled").and_then(|v| v.as_bool()) {
+            s.settings.translate_enabled = te;
+        }
+        if let Some(ts) = body.get("translateShortcut").and_then(|v| v.as_str()) {
+            match crate::translate::normalize_shortcut(ts) {
+                Some(norm) => s.settings.translate_shortcut = norm,
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "translateShortcut",
+                            "message": "Choose a safe shortcut (e.g. Ctrl+Alt+T, Alt+Shift+E, F8, or DoubleCtrlC)."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(lang) = body.get("translateTargetLang").and_then(|v| v.as_str()) {
+            let trimmed = lang.trim();
+            if crate::translate::is_valid_lang_code(trimmed) && trimmed != "auto" {
+                s.settings.translate_target_lang = trimmed.to_string();
+            } else {
+                let _ = send_json(
+                    req,
+                    422,
+                    &origin,
+                    Some(json!({
+                        "code": "E_VALIDATION",
+                        "field": "translateTargetLang",
+                        "message": "Invalid target language code."
+                    })),
+                );
+                return;
+            }
+        }
+        if let Some(mode) = body.get("translateMode").and_then(|v| v.as_str()) {
+            if crate::translate::is_valid_mode(mode) {
+                s.settings.translate_mode = mode.to_string();
+            }
+        }
+        if let Some(sf) = body.get("translateShowFeedback").and_then(|v| v.as_bool()) {
+            s.settings.translate_show_feedback = sf;
+        }
 
         s.save_settings();
         crate::hook::refresh_hook_snapshot(&s);
@@ -628,6 +675,74 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
     if path == "/api/update/install" && *req.method() == Method::Post {
         crate::updater::trigger_install();
         let _ = send_json(req, 200, &origin, Some(crate::updater::status_json()));
+        return;
+    }
+
+    if path == "/api/translate/test" && *req.method() == Method::Post {
+        let body = read_json_body(&mut req).unwrap_or_else(|| json!({}));
+        let text = body
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let default_to = {
+            let s = state.lock().unwrap();
+            s.settings.translate_target_lang.clone()
+        };
+        let to = body
+            .get("to")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_to);
+        let from = body
+            .get("from")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+
+        match crate::translate::translate_text_sync(text, from, to) {
+            Ok(res) => {
+                let _ = send_json(
+                    req,
+                    200,
+                    &origin,
+                    Some(json!({
+                        "translatedText": res.translated_text,
+                        "from": res.from,
+                        "to": res.to,
+                        "cached": res.cached,
+                        "latencyMs": res.latency_ms,
+                    })),
+                );
+            }
+            Err(msg) => {
+                let status = if msg.starts_with("Rate limited") {
+                    429
+                } else if msg.contains("5,000") || msg.starts_with("No text") || msg.starts_with("Invalid") {
+                    422
+                } else {
+                    502
+                };
+                let _ = send_json(
+                    req,
+                    status,
+                    &origin,
+                    Some(json!({ "code": "E_TRANSLATE", "message": msg })),
+                );
+            }
+        }
+        return;
+    }
+
+    if path == "/api/translate/recording" && *req.method() == Method::Post {
+        let body = read_json_body(&mut req).unwrap_or_else(|| json!({}));
+        let active = body
+            .get("active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        crate::hook::set_recording_shortcut(active);
+        let _ = send_json(req, 204, &origin, None);
         return;
     }
 
@@ -693,8 +808,6 @@ fn is_allowed_origin(origin: &str) -> bool {
         || origin == "https://mentions-blond.vercel.app"
         || origin == "https://mentions.pages.dev"
         || origin.ends_with(".umer.ai")
-        || origin.ends_with(".pages.dev")
-        || origin.ends_with(".vercel.app")
         || origin.starts_with("http://127.0.0.1")
         || origin.starts_with("http://localhost")
 }

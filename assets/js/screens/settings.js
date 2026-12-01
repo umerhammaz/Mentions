@@ -6,6 +6,60 @@ import { toast, confirmDialog } from "../ui.js";
 import { announce, formatDate } from "../a11y.js";
 
 const DOWNLOAD_URL = "https://github.com/umerhammaz/Mentions/releases/latest/download/mentions-daemon.exe";
+const TRANSLATE_SHORTCUT_PRESETS = [
+  { id: "Ctrl+Alt+T", label: "Ctrl + Alt + T" },
+  { id: "Alt+Shift+E", label: "Alt + Shift + E" },
+  { id: "Ctrl+Shift+E", label: "Ctrl + Shift + E" },
+  { id: "F8", label: "F8" },
+  { id: "DoubleCtrlC", label: "Double-tap Ctrl + C" },
+];
+const TARGET_LANGS = [
+  { id: "en", label: "English (en)" },
+  { id: "ur", label: "Urdu (ur)" },
+  { id: "ar", label: "Arabic (ar)" },
+  { id: "es", label: "Spanish (es)" },
+  { id: "fr", label: "French (fr)" },
+  { id: "de", label: "German (de)" },
+  { id: "hi", label: "Hindi (hi)" },
+  { id: "zh-CN", label: "Chinese Simplified (zh-CN)" },
+  { id: "tr", label: "Turkish (tr)" },
+  { id: "pt", label: "Portuguese (pt)" },
+  { id: "ru", label: "Russian (ru)" },
+  { id: "ja", label: "Japanese (ja)" },
+];
+
+function formatShortcutLabel(raw) {
+  if (!raw) return "Ctrl + Alt + T";
+  if (raw === "DoubleCtrlC") return "Double-tap Ctrl + C";
+  return raw.split("+").join(" + ");
+}
+
+function keyEventToShortcut(e) {
+  const code = e.code || "";
+  let key = null;
+  if (/^Key([A-Z])$/.test(code)) key = code.slice(3);
+  else if (/^Digit([0-9])$/.test(code)) key = code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(code)) key = code;
+  else if (code === "Space") key = "Space";
+  else if (code === "Pause") key = "Pause";
+  else if (code === "Insert") key = "Insert";
+  if (!key) return null;
+
+  const isFn = /^F([1-9]|1[0-2])$/.test(key) || key === "Pause";
+  if (!isFn && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    return { error: "Include Ctrl or Alt (plain Shift + letter would break capital typing)." };
+  }
+  if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && ["A", "C", "V", "X", "Z"].includes(key)) {
+    return { error: `Ctrl + ${key} is reserved for standard editing.` };
+  }
+  const parts = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Win");
+  parts.push(key);
+  return { value: parts.join("+") };
+}
 
 const screen = {
   title: "Settings",
@@ -27,6 +81,11 @@ const screen = {
         injectionFallback: "clipboard",
         autostart: false,
         statsEnabled: false,
+        translateEnabled: true,
+        translateShortcut: "Ctrl+Alt+T",
+        translateTargetLang: "en",
+        translateMode: "smart",
+        translateShowFeedback: true,
       };
     }
 
@@ -221,6 +280,222 @@ const screen = {
         )
       )
     ]);
+
+    let isRecordingShortcut = false;
+    let stopRecordShortcut = () => {};
+
+    card("translation", "Instant Translation", (status) => {
+      const currentShortcut = settings.translateShortcut || "Ctrl+Alt+T";
+      const shortcutBadge = h("span", { class: "code-token" }, formatShortcutLabel(currentShortcut));
+      const shortcutHint = h("span", { class: "t-caption" }, "Select text in any text box and press this shortcut to translate.");
+      const presetSelect = h("select", {
+        class: "input",
+        "aria-label": "Translation shortcut preset",
+        style: { width: "auto" },
+        onchange: async (e) => {
+          const val = e.target.value;
+          if (!val) return;
+          const res = await save({ translateShortcut: val }, "translation", status);
+          if (res?.translateShortcut) {
+            settings.translateShortcut = res.translateShortcut;
+            shortcutBadge.textContent = formatShortcutLabel(res.translateShortcut);
+          }
+        },
+      },
+        h("option", { value: "", selected: !TRANSLATE_SHORTCUT_PRESETS.some((p) => p.id === currentShortcut) }, "Custom shortcut"),
+        ...TRANSLATE_SHORTCUT_PRESETS.map((p) =>
+          h("option", { value: p.id, selected: p.id === currentShortcut }, p.label)
+        )
+      );
+
+      const recordBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: () => {
+          if (isRecordingShortcut) {
+            stopRecordShortcut();
+            return;
+          }
+          startRecordShortcut();
+        },
+      }, "Record shortcut");
+
+      const onRecordKeydown = async (e) => {
+        if (!isRecordingShortcut) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          stopRecordShortcut();
+          return;
+        }
+        if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+        const parsed = keyEventToShortcut(e);
+        if (!parsed) {
+          shortcutHint.textContent = "Use letters, numbers, Space, or F1–F12 with Ctrl or Alt.";
+          return;
+        }
+        if (parsed.error) {
+          shortcutHint.textContent = parsed.error;
+          return;
+        }
+        stopRecordShortcut();
+        const res = await save({ translateShortcut: parsed.value }, "translation", status);
+        if (res?.translateShortcut) {
+          settings.translateShortcut = res.translateShortcut;
+          shortcutBadge.textContent = formatShortcutLabel(res.translateShortcut);
+          presetSelect.value = TRANSLATE_SHORTCUT_PRESETS.some((p) => p.id === res.translateShortcut)
+            ? res.translateShortcut
+            : "";
+          shortcutHint.textContent = "Select text in any text box and press this shortcut to translate.";
+        }
+      };
+
+      function startRecordShortcut() {
+        isRecordingShortcut = true;
+        recordBtn.textContent = "Press keys... (Esc to cancel)";
+        shortcutHint.textContent = "Press your desired key combination now (e.g. Ctrl + Alt + T or Alt + Shift + E).";
+        request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
+        window.addEventListener("keydown", onRecordKeydown, true);
+      }
+
+      stopRecordShortcut = () => {
+        if (!isRecordingShortcut) return;
+        isRecordingShortcut = false;
+        recordBtn.textContent = "Record shortcut";
+        window.removeEventListener("keydown", onRecordKeydown, true);
+        request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+      };
+
+      const targetSelect = h("select", {
+        class: "input",
+        "aria-label": "Target language",
+        style: { width: "auto" },
+        onchange: (e) => {
+          settings.translateTargetLang = e.target.value;
+          save({ translateTargetLang: e.target.value }, "translation", status);
+        },
+      },
+        ...TARGET_LANGS.map((lang) =>
+          h("option", { value: lang.id, selected: (settings.translateTargetLang || "en") === lang.id }, lang.label)
+        )
+      );
+
+      const testInput = h("input", {
+        class: "input",
+        type: "text",
+        placeholder: "Type any non-English text to test (e.g. Bonjour tout le monde)",
+        "aria-label": "Sample text to translate",
+        style: { flex: "1", minWidth: "220px" },
+      });
+      const testOutput = h("span", { class: "t-caption", role: "status" }, "");
+      const testBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: async () => {
+          const sample = testInput.value.trim() || "Bonjour tout le monde";
+          if (!testInput.value.trim()) testInput.value = sample;
+          testBtn.disabled = true;
+          testBtn.textContent = "Translating...";
+          testOutput.textContent = "";
+          try {
+            const res = await request("/api/translate/test", {
+              method: "POST",
+              timeout: 10000,
+              body: { text: sample, to: settings.translateTargetLang || "en" },
+            });
+            if (res?.translatedText) {
+              const from = (res.from || "auto").toUpperCase();
+              const to = (res.to || "en").toUpperCase();
+              const tag = res.cached ? "cached" : `${res.latencyMs ?? 0}ms`;
+              testOutput.textContent = `${from} → ${to}: ${res.translatedText} (${tag})`;
+            }
+          } catch (err) {
+            testOutput.textContent = err instanceof ApiError && err.message ? err.message : "Translation test failed.";
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = "Test translate";
+          }
+        },
+      }, "Test translate");
+
+      return [
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Translate selected text with shortcut"),
+            h("span", { class: "t-caption" }, "Auto-detects any language and translates directly in any Windows app. Only text you explicitly trigger is sent over HTTPS.")
+          ),
+          toggleSwitch(settings.translateEnabled !== false, (checked) => {
+            settings.translateEnabled = checked;
+            save({ translateEnabled: checked }, "translation", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Shortcut"),
+            shortcutHint
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
+            shortcutBadge,
+            presetSelect,
+            recordBtn
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Target language"),
+            h("span", { class: "t-caption" }, "Source language is always auto-detected.")
+          ),
+          targetSelect
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "When triggered"),
+            h("span", { class: "t-caption" }, "Smart replaces editable text boxes immediately and shows a copy popup on read-only pages.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Translation mode" },
+            ...[
+              { id: "smart", label: "Smart" },
+              { id: "replace", label: "Replace" },
+              { id: "popup", label: "Popup" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "translateMode",
+                  value: opt.id,
+                  checked: (settings.translateMode || "smart") === opt.id,
+                  onchange: () => {
+                    settings.translateMode = opt.id;
+                    save({ translateMode: opt.id }, "translation", status);
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Show floating status indicator"),
+            h("span", { class: "t-caption" }, "Displays a subtle pill near your cursor while translating or if an error occurs.")
+          ),
+          toggleSwitch(settings.translateShowFeedback !== false, (checked) => {
+            settings.translateShowFeedback = checked;
+            save({ translateShowFeedback: checked }, "translation", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text", style: { flex: "1" } },
+            h("span", { class: "t-body" }, "Test translation"),
+            testOutput
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap", flex: "1", justifyContent: "flex-end" } },
+            testInput,
+            testBtn
+          )
+        )
+      ];
+    });
 
     card("startup", "Startup & Privacy", (status) => [
       h("div", { class: "settings__row" },
@@ -434,7 +709,12 @@ const screen = {
     function dt(t) { return h("dt", { style: { color: "var(--on-surface-variant)" } }, t); }
     function dd(v) { return h("dd", { style: { fontFamily: "var(--font-mono)" } }, v instanceof Node ? v : String(v)); }
 
-    return { title: "Settings", unmount() {} };
+    return {
+      title: "Settings",
+      unmount() {
+        stopRecordShortcut();
+      },
+    };
   },
 };
 

@@ -1,11 +1,20 @@
 use crate::store::AppState;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const SELF_STAMP: usize = 0x4D45_4E54;
+
+#[cfg(windows)]
+pub(crate) struct CapturedSelection {
+    pub text: String,
+    pub snapshot: Option<ClipboardSnapshot>,
+    pub seq_after_copy: Option<u32>,
+}
 
 enum ExpandPayload {
     Text(String),
@@ -21,10 +30,43 @@ struct ExpandJob {
     target_hwnd: isize,
 }
 
+#[cfg(windows)]
+enum WorkerJob {
+    Expand(ExpandJob),
+    CaptureSelection {
+        target_hwnd: isize,
+        use_ctrl_insert: bool,
+        restore_clipboard: bool,
+        already_copied: bool,
+        reply: mpsc::SyncSender<Result<Option<CapturedSelection>, String>>,
+    },
+    ReplaceSelection {
+        job_id: u64,
+        seq_id: u64,
+        text: String,
+        target_hwnd: isize,
+        expected_focus_hwnd: isize,
+        expected_input_gen: Option<u64>,
+        use_shift_insert: bool,
+        restore_clipboard: bool,
+        original_snapshot: Option<ClipboardSnapshot>,
+        seq_after_copy: Option<u32>,
+        reply: Option<mpsc::SyncSender<bool>>,
+    },
+    RestoreClipboard {
+        snapshot: ClipboardSnapshot,
+        expected_seq: u32,
+    },
+    CopyText {
+        text: String,
+    },
+}
+
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static INJECTOR_BUSY: AtomicBool = AtomicBool::new(false);
 static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
-static WORKER: OnceLock<Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)>> = OnceLock::new();
+#[cfg(windows)]
+static WORKER: OnceLock<Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>> = OnceLock::new();
 
 pub fn init_injector_state(state: Arc<Mutex<AppState>>) {
     let _ = APP_STATE.set(state);
@@ -42,6 +84,16 @@ fn lookup_enabled_text(command_id: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
+fn enqueue_worker(job: WorkerJob) {
+    let queue = get_worker_queue();
+    let (lock, cvar) = &**queue;
+    if let Ok(mut q) = lock.lock() {
+        q.push_back(job);
+        cvar.notify_all();
+    }
+}
+
+#[cfg(windows)]
 fn enqueue_job(
     erase_count: usize,
     payload: ExpandPayload,
@@ -50,19 +102,117 @@ fn enqueue_job(
     target_hwnd: isize,
 ) {
     let id = JOB_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    let queue = get_worker_queue();
-    let (lock, cvar) = &**queue;
-    if let Ok(mut q) = lock.lock() {
-        q.push_back(ExpandJob {
-            id,
-            erase_count,
-            payload,
-            restore_clipboard,
-            fallback: fallback.to_string(),
-            target_hwnd,
-        });
-        cvar.notify_all();
-    }
+    enqueue_worker(WorkerJob::Expand(ExpandJob {
+        id,
+        erase_count,
+        payload,
+        restore_clipboard,
+        fallback: fallback.to_string(),
+        target_hwnd,
+    }));
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_selection_sync(
+    target_hwnd: isize,
+    use_ctrl_insert: bool,
+    restore_clipboard: bool,
+) -> Result<Option<CapturedSelection>, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    enqueue_worker(WorkerJob::CaptureSelection {
+        target_hwnd,
+        use_ctrl_insert,
+        restore_clipboard,
+        already_copied: false,
+        reply: tx,
+    });
+    rx.recv_timeout(Duration::from_millis(1200))
+        .map_err(|_| "Timed out capturing selection".to_string())?
+}
+
+#[cfg(windows)]
+pub(crate) fn read_current_clipboard_selection(
+    target_hwnd: isize,
+    restore_clipboard: bool,
+) -> Result<Option<CapturedSelection>, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    enqueue_worker(WorkerJob::CaptureSelection {
+        target_hwnd,
+        use_ctrl_insert: false,
+        restore_clipboard,
+        already_copied: true,
+        reply: tx,
+    });
+    rx.recv_timeout(Duration::from_millis(800))
+        .map_err(|_| "Timed out reading clipboard".to_string())?
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_selection_sync(
+    job_id: u64,
+    text: String,
+    target_hwnd: isize,
+    expected_focus_hwnd: isize,
+    expected_input_gen: u64,
+    use_shift_insert: bool,
+    restore_clipboard: bool,
+    original_snapshot: Option<ClipboardSnapshot>,
+    seq_after_copy: Option<u32>,
+) -> bool {
+    let seq_id = JOB_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let (tx, rx) = mpsc::sync_channel(1);
+    enqueue_worker(WorkerJob::ReplaceSelection {
+        job_id,
+        seq_id,
+        text,
+        target_hwnd,
+        expected_focus_hwnd,
+        expected_input_gen: Some(expected_input_gen),
+        use_shift_insert,
+        restore_clipboard,
+        original_snapshot,
+        seq_after_copy,
+        reply: Some(tx),
+    });
+    rx.recv_timeout(Duration::from_millis(1000)).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn replace_selection_from_popup(
+    text: String,
+    target_hwnd: isize,
+    expected_focus_hwnd: isize,
+    use_shift_insert: bool,
+    restore_clipboard: bool,
+) {
+    let seq_id = JOB_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    enqueue_worker(WorkerJob::ReplaceSelection {
+        job_id: 0,
+        seq_id,
+        text,
+        target_hwnd,
+        expected_focus_hwnd,
+        expected_input_gen: None,
+        use_shift_insert,
+        restore_clipboard,
+        original_snapshot: None,
+        seq_after_copy: None,
+        reply: None,
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn restore_clipboard_if_unchanged(snapshot: ClipboardSnapshot, expected_seq: u32) {
+    enqueue_worker(WorkerJob::RestoreClipboard {
+        snapshot,
+        expected_seq,
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn copy_text_to_clipboard(text: String) {
+    enqueue_worker(WorkerJob::CopyText { text });
 }
 
 #[allow(dead_code)]
@@ -124,7 +274,7 @@ pub fn expand_command_by_id(
 }
 
 #[cfg(windows)]
-fn get_worker_queue() -> &'static Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)> {
+fn get_worker_queue() -> &'static Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)> {
     WORKER.get_or_init(|| {
         let pair = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let worker_pair = Arc::clone(&pair);
@@ -136,10 +286,14 @@ fn get_worker_queue() -> &'static Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)> {
 }
 
 #[cfg(windows)]
-struct ClipboardSnapshot {
+pub(crate) struct ClipboardSnapshot {
     was_empty: bool,
     formats: Vec<(u32, Vec<u8>)>,
 }
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) struct ClipboardSnapshot;
 
 #[cfg(windows)]
 const MAX_TEXT_FORMAT_BYTES: usize = 2 * 1024 * 1024;
@@ -148,7 +302,15 @@ const MAX_IMAGE_FORMAT_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(windows)]
+const MAX_CAPTURE_CLIPBOARD_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
 const BACKSPACE_SETTLE_MS: u64 = 30;
+#[cfg(windows)]
+const MODIFIER_SETTLE_MS: u64 = 20;
+#[cfg(windows)]
+const COPY_POLL_STEP_MS: u64 = 10;
+#[cfg(windows)]
+const COPY_POLL_MAX_STEPS: usize = 22;
 #[cfg(windows)]
 const PASTE_SETTLE_MS: u64 = 15;
 #[cfg(windows)]
@@ -171,106 +333,334 @@ impl Drop for BusyGuard {
 }
 
 #[cfg(windows)]
-unsafe fn run_worker(queue: Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)>) {
+unsafe fn finish_clipboard_restore(
+    queue: &Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>,
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    seq_id: u64,
+    seq_after_set: u32,
+    text_len: usize,
+    snap: &ClipboardSnapshot,
+) {
     use windows_sys::Win32::System::DataExchange::{
         GetClipboardSequenceNumber, GetOpenClipboardWindow,
     };
 
+    let extra_ms = ((text_len / 2000).min(5) as u64) * 50;
+    let floor = Duration::from_millis(RESTORE_BASE_MS + extra_ms);
+    if wait_cancelable(queue, owner_hwnd, seq_id, seq_after_set, floor) {
+        return;
+    }
+    for _ in 0..OPEN_CLIPBOARD_MAX_POLLS {
+        if GetOpenClipboardWindow().is_null() {
+            break;
+        }
+        if wait_cancelable(
+            queue,
+            owner_hwnd,
+            seq_id,
+            seq_after_set,
+            Duration::from_millis(OPEN_CLIPBOARD_POLL_MS),
+        ) {
+            break;
+        }
+    }
+    if JOB_SEQ.load(Ordering::Acquire) == seq_id && GetClipboardSequenceNumber() == seq_after_set {
+        restore_clipboard_snapshot(owner_hwnd, snap, seq_after_set);
+    }
+}
+
+#[cfg(windows)]
+unsafe fn run_worker(queue: Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>) {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
     let owner_hwnd = create_clipboard_owner_window();
 
     loop {
-        let job = pop_next_job(&queue);
+        let item = pop_next_job(&queue);
         INJECTOR_BUSY.store(true, Ordering::Release);
         let _busy_guard = BusyGuard;
         pump_owner_messages(owner_hwnd);
 
-        let text = match job.payload {
-            ExpandPayload::Text(t) => t,
-            ExpandPayload::CommandId(ref cmd_id) => match lookup_enabled_text(cmd_id) {
-                Some(t) => t,
-                None => continue,
-            },
-        };
+        match item {
+            WorkerJob::Expand(job) => {
+                let text = match job.payload {
+                    ExpandPayload::Text(t) => t,
+                    ExpandPayload::CommandId(ref cmd_id) => match lookup_enabled_text(cmd_id) {
+                        Some(t) => t,
+                        None => continue,
+                    },
+                };
 
-        if !is_same_target_window(job.target_hwnd) {
-            continue;
-        }
-
-        release_held_modifiers();
-
-        if job.erase_count > 0 && !send_backspaces(job.erase_count) {
-            continue;
-        }
-
-        if job.erase_count > 0 {
-            thread::sleep(Duration::from_millis(BACKSPACE_SETTLE_MS));
-        }
-
-        if !is_same_target_window(job.target_hwnd) {
-            continue;
-        }
-
-        if job.fallback == "unicode" && text.len() <= 512 {
-            send_unicode_string_safe(&text, job.target_hwnd);
-            continue;
-        }
-
-        let snapshot = if job.restore_clipboard {
-            read_clipboard_snapshot(owner_hwnd)
-        } else {
-            None
-        };
-
-        if !write_stealth_clipboard(owner_hwnd, &text) {
-            send_unicode_string_safe(&text, job.target_hwnd);
-            continue;
-        }
-
-        let seq_after_set = GetClipboardSequenceNumber();
-        thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
-
-        if !is_same_target_window(job.target_hwnd)
-            || JOB_SEQ.load(Ordering::Acquire) != job.id
-            || GetClipboardSequenceNumber() != seq_after_set
-        {
-            continue;
-        }
-
-        if !send_ctrl_v() {
-            continue;
-        }
-
-        if let Some(snap) = snapshot {
-            let extra_ms = ((text.len() / 2000).min(5) as u64) * 50;
-            let floor = Duration::from_millis(RESTORE_BASE_MS + extra_ms);
-            if wait_cancelable(&queue, owner_hwnd, job.id, seq_after_set, floor) {
-                continue;
-            }
-            for _ in 0..OPEN_CLIPBOARD_MAX_POLLS {
-                if GetOpenClipboardWindow().is_null() {
-                    break;
+                if !is_same_target_window(job.target_hwnd) {
+                    continue;
                 }
-                if wait_cancelable(
-                    &queue,
+
+                release_held_modifiers();
+
+                if job.erase_count > 0 && !send_backspaces(job.erase_count) {
+                    continue;
+                }
+
+                if job.erase_count > 0 {
+                    thread::sleep(Duration::from_millis(BACKSPACE_SETTLE_MS));
+                }
+
+                if !is_same_target_window(job.target_hwnd) {
+                    continue;
+                }
+
+                if job.fallback == "unicode" && text.len() <= 512 {
+                    send_unicode_string_safe(&text, job.target_hwnd);
+                    continue;
+                }
+
+                let snapshot = if job.restore_clipboard {
+                    read_clipboard_snapshot(owner_hwnd)
+                } else {
+                    None
+                };
+
+                if !write_stealth_clipboard(owner_hwnd, &text) {
+                    send_unicode_string_safe(&text, job.target_hwnd);
+                    continue;
+                }
+
+                let seq_after_set = GetClipboardSequenceNumber();
+                thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
+
+                if !is_same_target_window(job.target_hwnd)
+                    || JOB_SEQ.load(Ordering::Acquire) != job.id
+                    || GetClipboardSequenceNumber() != seq_after_set
+                {
+                    continue;
+                }
+
+                if !send_ctrl_v() {
+                    continue;
+                }
+
+                if let Some(snap) = snapshot {
+                    finish_clipboard_restore(
+                        &queue,
+                        owner_hwnd,
+                        job.id,
+                        seq_after_set,
+                        text.len(),
+                        &snap,
+                    );
+                }
+            }
+            WorkerJob::CaptureSelection {
+                target_hwnd,
+                use_ctrl_insert,
+                restore_clipboard,
+                already_copied,
+                reply,
+            } => {
+                let result = handle_capture_selection(
                     owner_hwnd,
-                    job.id,
-                    seq_after_set,
-                    Duration::from_millis(OPEN_CLIPBOARD_POLL_MS),
-                ) {
-                    break;
+                    target_hwnd,
+                    use_ctrl_insert,
+                    restore_clipboard,
+                    already_copied,
+                );
+                let _ = reply.send(result);
+            }
+            WorkerJob::ReplaceSelection {
+                job_id,
+                seq_id,
+                text,
+                target_hwnd,
+                expected_focus_hwnd,
+                expected_input_gen,
+                use_shift_insert,
+                restore_clipboard,
+                original_snapshot,
+                seq_after_copy,
+                reply,
+            } => {
+                let stale = !is_same_target_window(target_hwnd)
+                    || (expected_focus_hwnd != 0
+                        && focused_window_for(target_hwnd) != expected_focus_hwnd)
+                    || expected_input_gen
+                        .map(|g| crate::hook::input_generation() != g)
+                        .unwrap_or(false)
+                    || (job_id != 0 && !crate::translate::is_job_current(job_id));
+
+                if stale {
+                    if let (Some(snap), Some(seq)) = (original_snapshot, seq_after_copy) {
+                        restore_clipboard_snapshot(owner_hwnd, &snap, seq);
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(false);
+                    }
+                    continue;
+                }
+
+                let snapshot = match original_snapshot {
+                    Some(snap) => Some(snap),
+                    None if restore_clipboard => read_clipboard_snapshot(owner_hwnd),
+                    None => None,
+                };
+
+                release_held_modifiers();
+                if !write_stealth_clipboard(owner_hwnd, &text) {
+                    if let (Some(snap), Some(seq)) = (snapshot, seq_after_copy) {
+                        restore_clipboard_snapshot(owner_hwnd, &snap, seq);
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(false);
+                    }
+                    continue;
+                }
+
+                let seq_after_set = GetClipboardSequenceNumber();
+                thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
+
+                let still_ok = is_same_target_window(target_hwnd)
+                    && (expected_focus_hwnd == 0
+                        || focused_window_for(target_hwnd) == expected_focus_hwnd)
+                    && expected_input_gen
+                        .map(|g| crate::hook::input_generation() == g)
+                        .unwrap_or(true)
+                    && (job_id == 0 || crate::translate::is_job_current(job_id))
+                    && JOB_SEQ.load(Ordering::Acquire) == seq_id
+                    && GetClipboardSequenceNumber() == seq_after_set;
+
+                if !still_ok {
+                    if let Some(snap) = snapshot {
+                        restore_clipboard_snapshot(owner_hwnd, &snap, seq_after_set);
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(false);
+                    }
+                    continue;
+                }
+
+                let pasted = if use_shift_insert {
+                    send_shift_insert()
+                } else {
+                    send_ctrl_v()
+                };
+                if let Some(tx) = reply {
+                    let _ = tx.send(pasted);
+                }
+
+                if let Some(snap) = snapshot {
+                    finish_clipboard_restore(
+                        &queue,
+                        owner_hwnd,
+                        seq_id,
+                        seq_after_set,
+                        text.len(),
+                        &snap,
+                    );
                 }
             }
-            if JOB_SEQ.load(Ordering::Acquire) == job.id
-                && GetClipboardSequenceNumber() == seq_after_set
-            {
-                restore_clipboard_snapshot(owner_hwnd, &snap, seq_after_set);
+            WorkerJob::RestoreClipboard {
+                snapshot,
+                expected_seq,
+            } => {
+                restore_clipboard_snapshot(owner_hwnd, &snapshot, expected_seq);
+            }
+            WorkerJob::CopyText { text } => {
+                let _ = write_plain_clipboard(owner_hwnd, &text);
             }
         }
     }
 }
 
 #[cfg(windows)]
-fn pop_next_job(queue: &Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)>) -> ExpandJob {
+unsafe fn handle_capture_selection(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    target_hwnd: isize,
+    use_ctrl_insert: bool,
+    restore_clipboard: bool,
+    already_copied: bool,
+) -> Result<Option<CapturedSelection>, String> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+    if !is_same_target_window(target_hwnd) {
+        return Ok(None);
+    }
+
+    if already_copied {
+        let text = match read_clipboard_unicode_text(owner_hwnd)? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let snapshot = if restore_clipboard {
+            read_clipboard_snapshot(owner_hwnd)
+        } else {
+            None
+        };
+        let seq = GetClipboardSequenceNumber();
+        return Ok(Some(CapturedSelection {
+            text,
+            snapshot,
+            seq_after_copy: Some(seq),
+        }));
+    }
+
+    let snapshot = if restore_clipboard {
+        read_clipboard_snapshot(owner_hwnd)
+    } else {
+        None
+    };
+
+    release_held_modifiers();
+    thread::sleep(Duration::from_millis(MODIFIER_SETTLE_MS));
+
+    if !is_same_target_window(target_hwnd) {
+        return Ok(None);
+    }
+
+    let seq_before = GetClipboardSequenceNumber();
+    let copied = if use_ctrl_insert {
+        send_ctrl_insert()
+    } else {
+        send_ctrl_c()
+    };
+    if !copied {
+        return Ok(None);
+    }
+
+    let mut seq_after = seq_before;
+    for _ in 0..COPY_POLL_MAX_STEPS {
+        thread::sleep(Duration::from_millis(COPY_POLL_STEP_MS));
+        seq_after = GetClipboardSequenceNumber();
+        if seq_after != seq_before {
+            break;
+        }
+    }
+
+    if seq_after == seq_before {
+        return Ok(None);
+    }
+
+    match read_clipboard_unicode_text(owner_hwnd) {
+        Ok(Some(text)) => Ok(Some(CapturedSelection {
+            text,
+            snapshot,
+            seq_after_copy: Some(seq_after),
+        })),
+        Ok(None) => {
+            if let Some(snap) = snapshot {
+                restore_clipboard_snapshot(owner_hwnd, &snap, seq_after);
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            if let Some(snap) = snapshot {
+                restore_clipboard_snapshot(owner_hwnd, &snap, seq_after);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn pop_next_job(queue: &Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>) -> WorkerJob {
     let (lock, cvar) = &**queue;
     let mut q = lock.lock().unwrap();
     loop {
@@ -283,7 +673,7 @@ fn pop_next_job(queue: &Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)>) -> ExpandJob
 
 #[cfg(windows)]
 unsafe fn wait_cancelable(
-    queue: &Arc<(Mutex<VecDeque<ExpandJob>>, Condvar)>,
+    queue: &Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>,
     owner_hwnd: windows_sys::Win32::Foundation::HWND,
     my_id: u64,
     seq_after_set: u32,
@@ -325,6 +715,34 @@ unsafe fn is_same_target_window(target_hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     target_hwnd == 0 || (GetForegroundWindow() as isize) == target_hwnd
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn is_same_target_window_pub(target_hwnd: isize) -> bool {
+    is_same_target_window(target_hwnd)
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn focused_window_for(target_hwnd: isize) -> isize {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+
+    if target_hwnd == 0 {
+        return 0;
+    }
+    let tid = GetWindowThreadProcessId(target_hwnd as HWND, std::ptr::null_mut());
+    if tid == 0 {
+        return target_hwnd;
+    }
+    let mut gui: GUITHREADINFO = std::mem::zeroed();
+    gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+        gui.hwndFocus as isize
+    } else {
+        target_hwnd
+    }
 }
 
 #[cfg(windows)]
@@ -475,22 +893,25 @@ unsafe fn send_backspaces(count: usize) -> bool {
 }
 
 #[cfg(windows)]
-unsafe fn send_ctrl_v() -> bool {
+unsafe fn send_key_chord(mod_vk: u16, mod_ext: bool, key_vk: u16, key_ext: bool) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        MAPVK_VK_TO_VSC, VK_LCONTROL, VK_V,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
     };
 
-    let ctrl_scan = MapVirtualKeyW(VK_LCONTROL as u32, MAPVK_VK_TO_VSC) as u16;
-    let v_scan = MapVirtualKeyW(VK_V as u32, MAPVK_VK_TO_VSC) as u16;
+    let mod_scan = MapVirtualKeyW(mod_vk as u32, MAPVK_VK_TO_VSC) as u16;
+    let key_scan = MapVirtualKeyW(key_vk as u32, MAPVK_VK_TO_VSC) as u16;
+    let mod_base = if mod_ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
+    let key_base = if key_ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
+
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_LCONTROL,
-                    wScan: ctrl_scan,
-                    dwFlags: 0,
+                    wVk: mod_vk,
+                    wScan: mod_scan,
+                    dwFlags: mod_base,
                     time: 0,
                     dwExtraInfo: SELF_STAMP,
                 },
@@ -500,9 +921,9 @@ unsafe fn send_ctrl_v() -> bool {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_V,
-                    wScan: v_scan,
-                    dwFlags: 0,
+                    wVk: key_vk,
+                    wScan: key_scan,
+                    dwFlags: key_base,
                     time: 0,
                     dwExtraInfo: SELF_STAMP,
                 },
@@ -512,9 +933,9 @@ unsafe fn send_ctrl_v() -> bool {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_V,
-                    wScan: v_scan,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    wVk: key_vk,
+                    wScan: key_scan,
+                    dwFlags: key_base | KEYEVENTF_KEYUP,
                     time: 0,
                     dwExtraInfo: SELF_STAMP,
                 },
@@ -524,9 +945,9 @@ unsafe fn send_ctrl_v() -> bool {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VK_LCONTROL,
-                    wScan: ctrl_scan,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    wVk: mod_vk,
+                    wScan: mod_scan,
+                    dwFlags: mod_base | KEYEVENTF_KEYUP,
                     time: 0,
                     dwExtraInfo: SELF_STAMP,
                 },
@@ -540,6 +961,54 @@ unsafe fn send_ctrl_v() -> bool {
         std::mem::size_of::<INPUT>() as i32,
     );
     sent == inputs.len() as u32
+}
+
+#[cfg(windows)]
+unsafe fn send_ctrl_v() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_V};
+    send_key_chord(VK_LCONTROL, false, VK_V, false)
+}
+
+#[cfg(windows)]
+unsafe fn send_ctrl_c() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_LCONTROL};
+    send_key_chord(VK_LCONTROL, false, VK_C, false)
+}
+
+#[cfg(windows)]
+unsafe fn send_ctrl_insert() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_LCONTROL};
+    send_key_chord(VK_LCONTROL, false, VK_INSERT, true)
+}
+
+#[cfg(windows)]
+unsafe fn send_shift_insert() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_LSHIFT};
+    send_key_chord(VK_LSHIFT, false, VK_INSERT, true)
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn is_terminal_window(target_hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    if target_hwnd == 0 {
+        return false;
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(target_hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        name.as_str(),
+        "ConsoleWindowClass"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "mintty"
+            | "PuTTY"
+            | "VirtualConsoleClass"
+    )
 }
 
 #[cfg(windows)]
@@ -835,9 +1304,54 @@ unsafe fn restore_clipboard_snapshot(
 }
 
 #[cfg(windows)]
-unsafe fn write_stealth_clipboard(
+unsafe fn read_clipboard_unicode_text(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Result<Option<String>, String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    if !open_clipboard_with_retry(owner_hwnd, 15) {
+        return Ok(None);
+    }
+
+    let handle = GetClipboardData(CF_UNICODETEXT);
+    if handle.is_null() {
+        CloseClipboard();
+        return Ok(None);
+    }
+
+    let size = GlobalSize(handle);
+    if size == 0 {
+        CloseClipboard();
+        return Ok(None);
+    }
+    if size > MAX_CAPTURE_CLIPBOARD_BYTES {
+        CloseClipboard();
+        return Err("Selection exceeds 5,000 characters".to_string());
+    }
+
+    let ptr = GlobalLock(handle) as *const u16;
+    if ptr.is_null() {
+        CloseClipboard();
+        return Ok(None);
+    }
+
+    let max_units = size / 2;
+    let slice = std::slice::from_raw_parts(ptr, max_units);
+    let end = slice.iter().position(|&u| u == 0).unwrap_or(max_units);
+    let text = String::from_utf16_lossy(&slice[..end]);
+    GlobalUnlock(handle);
+    CloseClipboard();
+    Ok(Some(text))
+}
+
+#[cfg(windows)]
+unsafe fn write_clipboard_text(
     owner_hwnd: windows_sys::Win32::Foundation::HWND,
     text: &str,
+    stealth: bool,
 ) -> bool {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
@@ -897,12 +1411,30 @@ unsafe fn write_stealth_clipboard(
         return false;
     }
 
-    set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing\0", 1);
-    set_clipboard_dword_flag("CanIncludeInClipboardHistory\0", 0);
-    set_clipboard_dword_flag("CanUploadToCloudClipboard\0", 0);
+    if stealth {
+        set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing\0", 1);
+        set_clipboard_dword_flag("CanIncludeInClipboardHistory\0", 0);
+        set_clipboard_dword_flag("CanUploadToCloudClipboard\0", 0);
+    }
 
     CloseClipboard();
     true
+}
+
+#[cfg(windows)]
+unsafe fn write_stealth_clipboard(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    text: &str,
+) -> bool {
+    write_clipboard_text(owner_hwnd, text, true)
+}
+
+#[cfg(windows)]
+unsafe fn write_plain_clipboard(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    text: &str,
+) -> bool {
+    write_clipboard_text(owner_hwnd, text, false)
 }
 
 #[cfg(windows)]

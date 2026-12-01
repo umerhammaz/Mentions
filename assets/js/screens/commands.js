@@ -194,10 +194,13 @@ const routeScreen = {
       }
       const term = state.settings?.terminator || "space";
       const termKey = terminatorLabel(term);
+      const trShortcut = state.settings?.translateShortcut === "DoubleCtrlC"
+        ? "Double-tap Ctrl+C"
+        : (state.settings?.translateShortcut || "Ctrl+Alt+T");
       sandboxArea = h("textarea", {
         id: "sandbox-input",
         class: "textarea cmds__sandbox-input",
-        placeholder: `Type any @trigger followed by ${termKey} here...`,
+        placeholder: `Type any @trigger followed by ${termKey}, or select text and press ${trShortcut} to translate...`,
         onKeydown: async (e) => {
           const isMatchKey =
             (term === "enter" && e.key === "Enter" && !e.shiftKey) ||

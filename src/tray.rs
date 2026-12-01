@@ -24,6 +24,7 @@ const ID_OPEN_LOCAL: usize = 1005;
 const ID_PAIR: usize = 1002;
 const ID_COPY_PAIR: usize = 1007;
 const ID_TOGGLE_PAUSE: usize = 1003;
+const ID_TOGGLE_TRANSLATE: usize = 1010;
 const ID_CHECK_UPDATE: usize = 1008;
 const ID_INSTALL_UPDATE: usize = 1009;
 const ID_RESTART: usize = 1006;
@@ -139,6 +140,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
                     ID_PAIR => launch_pairing(),
                     ID_COPY_PAIR => copy_pair_code_to_clipboard(),
                     ID_TOGGLE_PAUSE => toggle_pause(),
+                    ID_TOGGLE_TRANSLATE => toggle_translate(),
                     ID_CHECK_UPDATE => crate::updater::trigger_check(false),
                     ID_INSTALL_UPDATE => crate::updater::trigger_install(),
                     ID_RESTART => crate::restart_daemon(),
@@ -165,10 +167,15 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         let Some(ctx) = TRAY_CTX.get() else {
             return;
         };
-        let (paused, code) = {
+        let (paused, translate_enabled, translate_shortcut, code) = {
             let mut s = ctx.state.lock().unwrap();
             let c = s.get_or_create_pair_code();
-            (s.settings.paused, c)
+            (
+                s.settings.paused,
+                s.settings.translate_enabled,
+                s.settings.translate_shortcut.clone(),
+                c,
+            )
         };
 
         let menu = CreatePopupMenu();
@@ -191,6 +198,15 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         } else {
             "Pause Expansion\0".encode_utf16().collect()
         };
+        let translate_lbl: Vec<u16> = if translate_enabled {
+            format!("Disable Translation ({})\0", translate_shortcut)
+                .encode_utf16()
+                .collect()
+        } else {
+            format!("Enable Translation ({})\0", translate_shortcut)
+                .encode_utf16()
+                .collect()
+        };
         let update_st = crate::updater::get_status();
         let check_lbl: Vec<u16> = "Check for Updates\0".encode_utf16().collect();
         let restart_lbl: Vec<u16> = "Restart Mentions\0".encode_utf16().collect();
@@ -211,6 +227,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         AppendMenuW(menu, MF_STRING, ID_PAIR, pair_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_COPY_PAIR, copy_pair_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE_PAUSE, pause_lbl.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TOGGLE_TRANSLATE, translate_lbl.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_RESTART, restart_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_lbl.as_ptr());
@@ -328,6 +345,16 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         };
         ctx.ws_hub
             .broadcast(&json!({ "type": "hook.state", "paused": next }));
+    }
+
+    fn toggle_translate() {
+        let Some(ctx) = TRAY_CTX.get() else {
+            return;
+        };
+        let mut s = ctx.state.lock().unwrap();
+        s.settings.translate_enabled = !s.settings.translate_enabled;
+        s.save_settings();
+        crate::hook::refresh_hook_snapshot(&s);
     }
 
     unsafe {

@@ -119,6 +119,16 @@ pub struct Settings {
     pub suggest_accept_key: String,
     #[serde(rename = "autoUpdate", default = "default_auto_update")]
     pub auto_update: bool,
+    #[serde(rename = "translateEnabled", default = "default_translate_enabled")]
+    pub translate_enabled: bool,
+    #[serde(rename = "translateShortcut", default = "default_translate_shortcut")]
+    pub translate_shortcut: String,
+    #[serde(rename = "translateTargetLang", default = "default_translate_target_lang")]
+    pub translate_target_lang: String,
+    #[serde(rename = "translateMode", default = "default_translate_mode")]
+    pub translate_mode: String,
+    #[serde(rename = "translateShowFeedback", default = "default_translate_show_feedback")]
+    pub translate_show_feedback: bool,
 }
 
 fn default_suggest_popup() -> bool {
@@ -130,6 +140,26 @@ fn default_suggest_accept_key() -> String {
 }
 
 fn default_auto_update() -> bool {
+    true
+}
+
+fn default_translate_enabled() -> bool {
+    true
+}
+
+fn default_translate_shortcut() -> String {
+    "Ctrl+Alt+T".to_string()
+}
+
+fn default_translate_target_lang() -> String {
+    "en".to_string()
+}
+
+fn default_translate_mode() -> String {
+    "smart".to_string()
+}
+
+fn default_translate_show_feedback() -> bool {
     true
 }
 
@@ -146,6 +176,11 @@ impl Default for Settings {
             suggest_popup: true,
             suggest_accept_key: "both".to_string(),
             auto_update: true,
+            translate_enabled: true,
+            translate_shortcut: default_translate_shortcut(),
+            translate_target_lang: default_translate_target_lang(),
+            translate_mode: default_translate_mode(),
+            translate_show_feedback: true,
         }
     }
 }
