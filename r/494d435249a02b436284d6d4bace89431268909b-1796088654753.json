@@ -1,0 +1,136 @@
+{
+  "v": 2,
+  "id": "zc_mx40t7lx_ghhd",
+  "sid": "s_mx40t7lv_tu3i",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796088654753,
+  "sha": "494d435249a02b436284d6d4bace89431268909b",
+  "branch": "main",
+  "delivery": "restore",
+  "msgSubj": "Zerocommit.dev — Restore to 7c7d745",
+  "msgHash": "84c442e33774f594",
+  "files": [
+    [
+      "assets/js/screens/commands.js",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/settings.js",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/hook.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/injector.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/main.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/server.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/store.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/suggest.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/translate.rs",
+      "d",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/tray.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/updater.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "test/stub-daemon.cjs",
+      "m",
+      "man",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 12,
+    "add": 0,
+    "mod": 11,
+    "del": 1,
+    "src": {
+      "man": 12
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 0,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 4563,
+  "restore": {
+    "rid": "rst_mx40t7kw_cucg",
+    "fromSha": "2ed81a7feb5861e162ff91b0d8743e26cf07641c",
+    "fromTree": "214b329f8ed6937b728d7fd944d4cb23eb96add3",
+    "toSha": "7c7d7455e4d00b31b277d8685b924d79e55234ab",
+    "toTree": "5ca45cab8af3ad4128eb59f5261a0544ad099a1a",
+    "backup": "backup/main-20261201-013048-2ed81a7",
+    "isUndo": false,
+    "undoesId": ""
+  },
+  "hash": "3f5d91add770adc5"
+}
