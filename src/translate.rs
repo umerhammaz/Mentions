@@ -803,16 +803,16 @@ unsafe fn run_translate_worker(pair: Arc<(Mutex<Option<TranslateJob>>, Condvar)>
     let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
     let (lock, cvar) = &*pair;
 
-    loop {
+    'worker: loop {
         let job = {
             let mut slot = match lock.lock() {
                 Ok(g) => g,
-                Err(_) => break,
+                Err(_) => break 'worker,
             };
             while slot.is_none() {
                 slot = match cvar.wait(slot) {
                     Ok(g) => g,
-                    Err(_) => break,
+                    Err(_) => break 'worker,
                 };
             }
             slot.take()
