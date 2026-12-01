@@ -1,0 +1,126 @@
+{
+  "v": 2,
+  "id": "zc_mx41x0yd_0icr",
+  "sid": "s_mx41x0yc_7sg5",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796090512141,
+  "sha": "d2529d796631fc256213ce3fab6a9b01f1bfe900",
+  "branch": "main",
+  "delivery": "direct",
+  "msgSubj": "feat(sync): Synchronized 12 file(s) across 1 prompt turn(s)",
+  "msgHash": "5157f00cc60b54aa",
+  "files": [
+    [
+      "src/translate.rs",
+      "a",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/store.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/injector.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/suggest.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/hook.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/server.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/main.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/updater.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/tray.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/settings.js",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/commands.js",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "test/stub-daemon.cjs",
+      "m",
+      "ai",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 12,
+    "add": 1,
+    "mod": 11,
+    "del": 0,
+    "src": {
+      "ai": 12
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 0,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 9828,
+  "hash": "eca97d51af9421cd"
+}
