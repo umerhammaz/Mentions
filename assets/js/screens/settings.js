@@ -410,7 +410,9 @@ const screen = {
               testOutput.textContent = `${from} → ${to}: ${res.translatedText} (${tag})`;
             }
           } catch (err) {
-            testOutput.textContent = err instanceof ApiError && err.message ? err.message : "Translation test failed.";
+            testOutput.textContent = err instanceof ApiError && err.status === 404
+              ? "Windows app needs an update (v0.1.2+) to support translation."
+              : (err instanceof ApiError && err.message ? err.message : "Translation test failed.");
           } finally {
             testBtn.disabled = false;
             testBtn.textContent = "Test translate";
