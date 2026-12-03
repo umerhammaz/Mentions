@@ -524,7 +524,11 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
 
     if path == "/api/settings" && *req.method() == Method::Get {
         let s = state.lock().unwrap();
-        let _ = send_json(req, 200, &origin, Some(json!(s.settings)));
+        let mut resp = serde_json::to_value(&s.settings).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("voiceApiKeySet".to_string(), json!(store::has_gemini_api_key()));
+        }
+        let _ = send_json(req, 200, &origin, Some(resp));
         return;
     }
 
@@ -616,12 +620,70 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         if let Some(sf) = body.get("translateShowFeedback").and_then(|v| v.as_bool()) {
             s.settings.translate_show_feedback = sf;
         }
+        if let Some(ve) = body.get("voiceEnabled").and_then(|v| v.as_bool()) {
+            s.settings.voice_enabled = ve;
+        }
+        if let Some(vs) = body.get("voiceShortcut").and_then(|v| v.as_str()) {
+            match crate::voice::normalize_voice_shortcut(vs) {
+                Some(norm) => s.settings.voice_shortcut = norm,
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "voiceShortcut",
+                            "message": "Choose a safe chord or function key (e.g. Ctrl+Alt+V, Alt+Shift+V, or F9)."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(tm) = body.get("voiceTriggerMode").and_then(|v| v.as_str()) {
+            if crate::voice::is_valid_trigger_mode(tm) {
+                s.settings.voice_trigger_mode = tm.to_string();
+            }
+        }
+        if let Some(of) = body.get("voiceOutputFormat").and_then(|v| v.as_str()) {
+            if crate::voice::is_valid_output_format(of) {
+                s.settings.voice_output_format = of.to_string();
+            }
+        }
+        if let Some(vlang) = body.get("voiceTargetLang").and_then(|v| v.as_str()) {
+            let trimmed = vlang.trim();
+            if crate::translate::is_valid_lang_code(trimmed) && trimmed != "auto" {
+                s.settings.voice_target_lang = trimmed.to_string();
+            } else {
+                let _ = send_json(
+                    req,
+                    422,
+                    &origin,
+                    Some(json!({
+                        "code": "E_VALIDATION",
+                        "field": "voiceTargetLang",
+                        "message": "Invalid target language code."
+                    })),
+                );
+                return;
+            }
+        }
+        if let Some(vm) = body.get("voiceMode").and_then(|v| v.as_str()) {
+            if crate::translate::is_valid_mode(vm) {
+                s.settings.voice_mode = vm.to_string();
+            }
+        }
+        if let Some(vsf) = body.get("voiceShowFeedback").and_then(|v| v.as_bool()) {
+            s.settings.voice_show_feedback = vsf;
+        }
 
         s.save_settings();
         crate::hook::refresh_hook_snapshot(&s);
         let mut resp = serde_json::to_value(&s.settings).unwrap_or_else(|_| json!({}));
         if let Some(obj) = resp.as_object_mut() {
             obj.insert("restartRequired".to_string(), json!(restart_required));
+            obj.insert("voiceApiKeySet".to_string(), json!(store::has_gemini_api_key()));
         }
         let _ = send_json(req, 200, &origin, Some(resp));
         if restart_required {
@@ -743,6 +805,72 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
             .unwrap_or(false);
         crate::hook::set_recording_shortcut(active);
         let _ = send_json(req, 204, &origin, None);
+        return;
+    }
+
+    if path == "/api/voice/key" && *req.method() == Method::Post {
+        let body = read_json_body(&mut req).unwrap_or_else(|| json!({}));
+        let key = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+        if key.len() > 256 {
+            let _ = send_json(
+                req,
+                422,
+                &origin,
+                Some(json!({ "code": "E_VALIDATION", "message": "Invalid API key length" })),
+            );
+            return;
+        }
+        match store::save_gemini_api_key(key) {
+            Ok(()) => {
+                let _ = send_json(
+                    req,
+                    200,
+                    &origin,
+                    Some(json!({ "voiceApiKeySet": store::has_gemini_api_key() })),
+                );
+            }
+            Err(msg) => {
+                let _ = send_json(
+                    req,
+                    500,
+                    &origin,
+                    Some(json!({ "code": "E_INTERNAL", "message": msg })),
+                );
+            }
+        }
+        return;
+    }
+
+    if path == "/api/voice/test" && *req.method() == Method::Post {
+        match crate::voice::test_connection_sync() {
+            Ok(ms) => {
+                let _ = send_json(
+                    req,
+                    200,
+                    &origin,
+                    Some(json!({
+                        "ok": true,
+                        "model": "gemini-4-live",
+                        "latencyMs": ms,
+                    })),
+                );
+            }
+            Err(msg) => {
+                let status = if msg.starts_with("No Gemini API key") {
+                    422
+                } else if msg.starts_with("Rate limited") {
+                    429
+                } else {
+                    502
+                };
+                let _ = send_json(
+                    req,
+                    status,
+                    &origin,
+                    Some(json!({ "code": "E_VOICE", "message": msg })),
+                );
+            }
+        }
         return;
     }
 
@@ -1066,7 +1194,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {

@@ -8,6 +8,7 @@ mod suggest;
 mod translate;
 mod tray;
 mod updater;
+mod voice;
 
 use std::io::Write;
 use std::net::TcpStream;
@@ -68,6 +69,7 @@ fn main() {
     injector::init_injector_state(Arc::clone(&state));
     suggest::start_suggest_engine();
     translate::start_translate_engine(Arc::clone(&state));
+    voice::start_voice_engine(Arc::clone(&state));
     hook::start_hook_engine(Arc::clone(&state));
     server::start_http_server(Arc::clone(&state), ws_hub.clone());
     updater::start_updater_loop(Arc::clone(&state), ws_hub.clone());
@@ -90,7 +92,7 @@ fn acquire_or_replace_instance(port: u16) -> Option<InstanceGuard> {
 
 pub fn restart_daemon() {
     for _ in 0..40 {
-        if !injector::is_busy() && !translate::is_busy() {
+        if !injector::is_busy() && !translate::is_busy() && !voice::is_busy() {
             break;
         }
         thread::sleep(Duration::from_millis(50));

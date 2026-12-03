@@ -13,6 +13,13 @@ const TRANSLATE_SHORTCUT_PRESETS = [
   { id: "F8", label: "F8" },
   { id: "DoubleCtrlC", label: "Double-tap Ctrl + C" },
 ];
+const VOICE_SHORTCUT_PRESETS = [
+  { id: "Ctrl+Alt+V", label: "Ctrl + Alt + V" },
+  { id: "Alt+Shift+V", label: "Alt + Shift + V" },
+  { id: "Ctrl+Shift+V", label: "Ctrl + Shift + V" },
+  { id: "F9", label: "F9" },
+  { id: "F10", label: "F10" },
+];
 const TARGET_LANGS = [
   { id: "en", label: "English (en)" },
   { id: "ur", label: "Urdu (ur)" },
@@ -86,6 +93,14 @@ const screen = {
         translateTargetLang: "en",
         translateMode: "smart",
         translateShowFeedback: true,
+        voiceEnabled: true,
+        voiceShortcut: "Ctrl+Alt+V",
+        voiceTriggerMode: "smart",
+        voiceOutputFormat: "english",
+        voiceTargetLang: "en",
+        voiceMode: "smart",
+        voiceShowFeedback: true,
+        voiceApiKeySet: false,
       };
     }
 
@@ -283,6 +298,8 @@ const screen = {
 
     let isRecordingShortcut = false;
     let stopRecordShortcut = () => {};
+    let isRecordingVoiceShortcut = false;
+    let stopRecordVoiceShortcut = () => {};
 
     card("translation", "Instant Translation", (status) => {
       const currentShortcut = settings.translateShortcut || "Ctrl+Alt+T";
@@ -496,6 +513,322 @@ const screen = {
             testBtn
           )
         )
+      ];
+    });
+
+    card("voice", "Voice Dictation (Gemini Live)", (status) => {
+      const currentShortcut = settings.voiceShortcut || "Ctrl+Alt+V";
+      const shortcutBadge = h("span", { class: "code-token" }, formatShortcutLabel(currentShortcut));
+      const shortcutHint = h(
+        "span",
+        { class: "t-caption" },
+        "Tap for hands-free toggle, or hold while speaking and release to paste."
+      );
+
+      const presetSelect = h("select", {
+        class: "input",
+        "aria-label": "Voice dictation shortcut preset",
+        style: { width: "auto" },
+        onchange: async (e) => {
+          const val = e.target.value;
+          if (!val) return;
+          const res = await save({ voiceShortcut: val }, "voice", status);
+          if (res?.voiceShortcut) {
+            settings.voiceShortcut = res.voiceShortcut;
+            shortcutBadge.textContent = formatShortcutLabel(res.voiceShortcut);
+          }
+        },
+      },
+        h("option", { value: "", selected: !VOICE_SHORTCUT_PRESETS.some((p) => p.id === currentShortcut) }, "Custom shortcut"),
+        ...VOICE_SHORTCUT_PRESETS.map((p) =>
+          h("option", { value: p.id, selected: p.id === currentShortcut }, p.label)
+        )
+      );
+
+      const recordBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: () => {
+          if (isRecordingVoiceShortcut) {
+            stopRecordVoiceShortcut();
+            return;
+          }
+          stopRecordShortcut();
+          startRecordVoiceShortcut();
+        },
+      }, "Record shortcut");
+
+      const onRecordVoiceKeydown = async (e) => {
+        if (!isRecordingVoiceShortcut) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          stopRecordVoiceShortcut();
+          return;
+        }
+        if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+        const parsed = keyEventToShortcut(e);
+        if (!parsed) {
+          shortcutHint.textContent = "Use letters, numbers, Space, or F1–F12 with Ctrl or Alt.";
+          return;
+        }
+        if (parsed.error) {
+          shortcutHint.textContent = parsed.error;
+          return;
+        }
+        stopRecordVoiceShortcut();
+        const res = await save({ voiceShortcut: parsed.value }, "voice", status);
+        if (res?.voiceShortcut) {
+          settings.voiceShortcut = res.voiceShortcut;
+          shortcutBadge.textContent = formatShortcutLabel(res.voiceShortcut);
+          presetSelect.value = VOICE_SHORTCUT_PRESETS.some((p) => p.id === res.voiceShortcut)
+            ? res.voiceShortcut
+            : "";
+          shortcutHint.textContent = "Tap for hands-free toggle, or hold while speaking and release to paste.";
+        }
+      };
+
+      function startRecordVoiceShortcut() {
+        isRecordingVoiceShortcut = true;
+        recordBtn.textContent = "Press keys... (Esc to cancel)";
+        shortcutHint.textContent = "Press your desired voice shortcut (e.g. Ctrl + Alt + V or F9).";
+        request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
+        window.addEventListener("keydown", onRecordVoiceKeydown, true);
+      }
+
+      stopRecordVoiceShortcut = () => {
+        if (!isRecordingVoiceShortcut) return;
+        isRecordingVoiceShortcut = false;
+        recordBtn.textContent = "Record shortcut";
+        window.removeEventListener("keydown", onRecordVoiceKeydown, true);
+        request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+      };
+
+      const keyStatus = h(
+        "span",
+        { class: "t-caption", role: "status" },
+        settings.voiceApiKeySet ? "Encrypted key saved on this PC." : "No Gemini API key saved yet."
+      );
+      const keyInput = h("input", {
+        class: "input",
+        type: "password",
+        autocomplete: "off",
+        spellcheck: "false",
+        placeholder: settings.voiceApiKeySet ? "Enter new key to replace..." : "Paste Gemini API key (AIza...)",
+        "aria-label": "Gemini API key",
+        style: { flex: "1", minWidth: "220px" },
+      });
+      const saveKeyBtn = h("button", {
+        class: "btn btn--sm btn--primary",
+        type: "button",
+        onClick: async () => {
+          const val = keyInput.value.trim();
+          if (!val) {
+            toast({ message: "Paste your Gemini API key first." });
+            return;
+          }
+          saveKeyBtn.disabled = true;
+          try {
+            const res = await request("/api/voice/key", { method: "POST", body: { apiKey: val } });
+            keyInput.value = "";
+            settings.voiceApiKeySet = Boolean(res?.voiceApiKeySet);
+            keyInput.placeholder = settings.voiceApiKeySet ? "Enter new key to replace..." : "Paste Gemini API key (AIza...)";
+            keyStatus.textContent = settings.voiceApiKeySet ? "Encrypted key saved on this PC." : "No Gemini API key saved yet.";
+            clearKeyBtn.hidden = !settings.voiceApiKeySet;
+            toast({ message: "Gemini API key saved securely." });
+          } catch (err) {
+            toast({ message: err instanceof ApiError && err.message ? err.message : "Couldn't save API key." });
+          } finally {
+            saveKeyBtn.disabled = false;
+          }
+        },
+      }, "Save key");
+      const clearKeyBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        hidden: !settings.voiceApiKeySet,
+        onClick: async () => {
+          clearKeyBtn.disabled = true;
+          try {
+            await request("/api/voice/key", { method: "POST", body: { apiKey: "" } });
+            settings.voiceApiKeySet = false;
+            keyInput.placeholder = "Paste Gemini API key (AIza...)";
+            keyStatus.textContent = "Key removed.";
+            clearKeyBtn.hidden = true;
+            toast({ message: "Gemini API key cleared." });
+          } catch {
+            toast({ message: "Couldn't clear API key." });
+          } finally {
+            clearKeyBtn.disabled = false;
+          }
+        },
+      }, "Clear");
+      const testVoiceBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: async () => {
+          testVoiceBtn.disabled = true;
+          testVoiceBtn.textContent = "Testing...";
+          try {
+            const res = await request("/api/voice/test", { method: "POST", timeout: 10000 });
+            keyStatus.textContent = `Connected to ${res.model} (${res.latencyMs ?? 0}ms).`;
+          } catch (err) {
+            keyStatus.textContent = err instanceof ApiError && err.message
+              ? err.message
+              : "Gemini Live connection test failed.";
+          } finally {
+            testVoiceBtn.disabled = false;
+            testVoiceBtn.textContent = "Test connection";
+          }
+        },
+      }, "Test connection");
+
+      const targetSelect = h("select", {
+        class: "input",
+        "aria-label": "Voice target language",
+        style: { width: "auto" },
+        onchange: (e) => {
+          settings.voiceTargetLang = e.target.value;
+          save({ voiceTargetLang: e.target.value }, "voice", status);
+        },
+      },
+        ...TARGET_LANGS.map((lang) =>
+          h("option", { value: lang.id, selected: (settings.voiceTargetLang || "en") === lang.id }, lang.label)
+        )
+      );
+
+      return [
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Speak Roman Urdu + English to type"),
+            h("span", { class: "t-caption" }, "Streams mic audio to Gemini 4 Live on hotkey only. Mic stays closed when idle.")
+          ),
+          toggleSwitch(settings.voiceEnabled !== false, (checked) => {
+            settings.voiceEnabled = checked;
+            save({ voiceEnabled: checked }, "voice", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text", style: { flex: "1" } },
+            h("span", { class: "t-body" }, "Gemini API key"),
+            keyStatus
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap", flex: "1", justifyContent: "flex-end" } },
+            keyInput,
+            saveKeyBtn,
+            clearKeyBtn,
+            testVoiceBtn
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Shortcut"),
+            shortcutHint
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
+            shortcutBadge,
+            presetSelect,
+            recordBtn
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Trigger behavior"),
+            h("span", { class: "t-caption" }, "Smart lets you quick-tap to toggle or hold down while speaking.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Voice trigger mode" },
+            ...[
+              { id: "smart", label: "Smart" },
+              { id: "hold", label: "Hold" },
+              { id: "toggle", label: "Toggle" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "voiceTriggerMode",
+                  value: opt.id,
+                  checked: (settings.voiceTriggerMode || "smart") === opt.id,
+                  onchange: () => {
+                    settings.voiceTriggerMode = opt.id;
+                    save({ voiceTriggerMode: opt.id }, "voice", status);
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Output format"),
+            h("span", { class: "t-caption" }, "Choose translated text, Roman Urdu transcript, or both.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Voice output format" },
+            ...[
+              { id: "english", label: "Translated" },
+              { id: "roman_urdu", label: "Roman Urdu" },
+              { id: "both", label: "Both" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "voiceOutputFormat",
+                  value: opt.id,
+                  checked: (settings.voiceOutputFormat || "english") === opt.id,
+                  onchange: () => {
+                    settings.voiceOutputFormat = opt.id;
+                    save({ voiceOutputFormat: opt.id }, "voice", status);
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Target language"),
+            h("span", { class: "t-caption" }, "Language for the translated dictation output.")
+          ),
+          targetSelect
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "When finished"),
+            h("span", { class: "t-caption" }, "Smart pastes into editable fields and opens a popup on read-only screens.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Voice output mode" },
+            ...[
+              { id: "smart", label: "Smart" },
+              { id: "replace", label: "Insert" },
+              { id: "popup", label: "Popup" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "voiceMode",
+                  value: opt.id,
+                  checked: (settings.voiceMode || "smart") === opt.id,
+                  onchange: () => {
+                    settings.voiceMode = opt.id;
+                    save({ voiceMode: opt.id }, "voice", status);
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Show floating status indicator"),
+            h("span", { class: "t-caption" }, "Shows Listening and Translating pills near your cursor.")
+          ),
+          toggleSwitch(settings.voiceShowFeedback !== false, (checked) => {
+            settings.voiceShowFeedback = checked;
+            save({ voiceShowFeedback: checked }, "voice", status);
+          })
+        ),
       ];
     });
 
@@ -715,6 +1048,7 @@ const screen = {
       title: "Settings",
       unmount() {
         stopRecordShortcut();
+        stopRecordVoiceShortcut();
       },
     };
   },

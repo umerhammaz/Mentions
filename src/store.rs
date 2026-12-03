@@ -129,6 +129,20 @@ pub struct Settings {
     pub translate_mode: String,
     #[serde(rename = "translateShowFeedback", default = "default_translate_show_feedback")]
     pub translate_show_feedback: bool,
+    #[serde(rename = "voiceEnabled", default = "default_voice_enabled")]
+    pub voice_enabled: bool,
+    #[serde(rename = "voiceShortcut", default = "default_voice_shortcut")]
+    pub voice_shortcut: String,
+    #[serde(rename = "voiceTriggerMode", default = "default_voice_trigger_mode")]
+    pub voice_trigger_mode: String,
+    #[serde(rename = "voiceOutputFormat", default = "default_voice_output_format")]
+    pub voice_output_format: String,
+    #[serde(rename = "voiceTargetLang", default = "default_voice_target_lang")]
+    pub voice_target_lang: String,
+    #[serde(rename = "voiceMode", default = "default_voice_mode")]
+    pub voice_mode: String,
+    #[serde(rename = "voiceShowFeedback", default = "default_voice_show_feedback")]
+    pub voice_show_feedback: bool,
 }
 
 fn default_suggest_popup() -> bool {
@@ -163,6 +177,34 @@ fn default_translate_show_feedback() -> bool {
     true
 }
 
+fn default_voice_enabled() -> bool {
+    true
+}
+
+fn default_voice_shortcut() -> String {
+    "Ctrl+Alt+V".to_string()
+}
+
+fn default_voice_trigger_mode() -> String {
+    "smart".to_string()
+}
+
+fn default_voice_output_format() -> String {
+    "english".to_string()
+}
+
+fn default_voice_target_lang() -> String {
+    "en".to_string()
+}
+
+fn default_voice_mode() -> String {
+    "smart".to_string()
+}
+
+fn default_voice_show_feedback() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -181,6 +223,13 @@ impl Default for Settings {
             translate_target_lang: default_translate_target_lang(),
             translate_mode: default_translate_mode(),
             translate_show_feedback: true,
+            voice_enabled: default_voice_enabled(),
+            voice_shortcut: default_voice_shortcut(),
+            voice_trigger_mode: default_voice_trigger_mode(),
+            voice_output_format: default_voice_output_format(),
+            voice_target_lang: default_voice_target_lang(),
+            voice_mode: default_voice_mode(),
+            voice_show_feedback: default_voice_show_feedback(),
         }
     }
 }
@@ -678,3 +727,163 @@ pub fn sync_autostart(enabled: bool) {
 
 #[cfg(not(windows))]
 pub fn sync_autostart(_enabled: bool) {}
+
+const SECRET_ENTROPY: &[u8] = b"Mentions.GeminiApiKey.v1";
+
+fn secrets_path() -> PathBuf {
+    resolve_data_dir().join("secrets.bin")
+}
+
+pub fn has_gemini_api_key() -> bool {
+    load_gemini_api_key().is_some()
+}
+
+#[cfg(windows)]
+pub fn save_gemini_api_key(raw: &str) -> Result<(), String> {
+    let path = secrets_path();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let encrypted = dpapi_protect(trimmed.as_bytes())?;
+    let tmp = path.with_extension("bin.tmp");
+    let mut file = fs::File::create(&tmp).map_err(|_| "Failed to write encrypted key".to_string())?;
+    file.write_all(&encrypted)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "Failed to flush encrypted key".to_string())?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|_| "Failed to save encrypted key".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn save_gemini_api_key(raw: &str) -> Result<(), String> {
+    let path = secrets_path();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&path, trimmed.as_bytes()).map_err(|_| "Failed to save key".to_string())
+}
+
+#[cfg(windows)]
+pub fn load_gemini_api_key() -> Option<String> {
+    let raw = fs::read(secrets_path()).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let plain = dpapi_unprotect(&raw)?;
+    let key = String::from_utf8(plain).ok()?.trim().to_string();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn load_gemini_api_key() -> Option<String> {
+    let key = fs::read_to_string(secrets_path()).ok()?.trim().to_string();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let ent_blob = CRYPT_INTEGER_BLOB {
+        cbData: SECRET_ENTROPY.len() as u32,
+        pbData: SECRET_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            &ent_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err("Failed to encrypt API key with Windows DPAPI".to_string());
+    }
+    let bytes = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let out = slice.to_vec();
+        LocalFree(out_blob.pbData as _);
+        out
+    };
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let ent_blob = CRYPT_INTEGER_BLOB {
+        cbData: SECRET_ENTROPY.len() as u32,
+        pbData: SECRET_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            &ent_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return None;
+    }
+    let bytes = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let out = slice.to_vec();
+        LocalFree(out_blob.pbData as _);
+        out
+    };
+    Some(bytes)
+}

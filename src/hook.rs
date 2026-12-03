@@ -2,6 +2,7 @@ use crate::injector::{self, SELF_STAMP};
 use crate::store::{compact_preview, AppState};
 use crate::suggest::{self, SuggestItem, SuggestRequest};
 use crate::translate::{self, ParsedShortcut};
+use crate::voice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,6 +24,9 @@ struct HookSnapshot {
     suggest_accept_key: String,
     translate_enabled: bool,
     translate_shortcut: Option<ParsedShortcut>,
+    voice_enabled: bool,
+    voice_shortcut: Option<ParsedShortcut>,
+    voice_trigger_mode: String,
     commands: Vec<HookCommand>,
 }
 
@@ -73,6 +77,9 @@ pub fn refresh_hook_snapshot(state: &AppState) {
         suggest_accept_key: state.settings.suggest_accept_key.clone(),
         translate_enabled: state.settings.translate_enabled,
         translate_shortcut: translate::parse_shortcut(&state.settings.translate_shortcut),
+        voice_enabled: state.settings.voice_enabled,
+        voice_shortcut: voice::parse_voice_shortcut(&state.settings.voice_shortcut),
+        voice_trigger_mode: state.settings.voice_trigger_mode.clone(),
         commands,
     });
 
@@ -182,6 +189,7 @@ fn run_windows_ear_loop() {
 
     const LLKHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
     const DOUBLE_COPY_WINDOW_MS: u128 = 380;
+    const SMART_HOLD_THRESHOLD_MS: u128 = 350;
 
     struct HookTrack {
         buffer: String,
@@ -191,6 +199,9 @@ fn run_windows_ear_loop() {
         word_id: u64,
         last_click: Option<(isize, i32, i32)>,
         last_ctrl_c: Option<(isize, std::time::Instant)>,
+        voice_held_shortcut: Option<ParsedShortcut>,
+        voice_press_started: Option<std::time::Instant>,
+        voice_press_mode: String,
     }
 
     thread_local! {
@@ -202,6 +213,9 @@ fn run_windows_ear_loop() {
             word_id: 0,
             last_click: None,
             last_ctrl_c: None,
+            voice_held_shortcut: None,
+            voice_press_started: None,
+            voice_press_mode: String::new(),
         });
     }
 
@@ -260,15 +274,36 @@ fn run_windows_ear_loop() {
         let vk = kb.vkCode;
         let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
         if is_up {
-            let swallow = TRACK.with(|cell| {
+            let (swallow, should_stop_voice) = TRACK.with(|cell| {
                 let mut t = cell.borrow_mut();
-                if t.swallowed_vk == Some(vk) {
+                let mut stop_voice = false;
+                if let Some(held) = t.voice_held_shortcut {
+                    if is_shortcut_release_vk(vk, held) {
+                        t.voice_held_shortcut = None;
+                        let started = t.voice_press_started.take();
+                        let mode = t.voice_press_mode.as_str();
+                        if voice::is_recording()
+                            && (mode == "hold"
+                                || (mode == "smart"
+                                    && started.is_some_and(|ts| {
+                                        ts.elapsed().as_millis() >= SMART_HOLD_THRESHOLD_MS
+                                    })))
+                        {
+                            stop_voice = true;
+                        }
+                    }
+                }
+                let sw = if t.swallowed_vk == Some(vk) {
                     t.swallowed_vk = None;
                     true
                 } else {
                     false
-                }
+                };
+                (sw, stop_voice)
             });
+            if should_stop_voice {
+                voice::stop_recording(input_generation());
+            }
             if swallow {
                 return 1;
             }
@@ -307,6 +342,14 @@ fn run_windows_ear_loop() {
                 suggest::hide_translate_overlay();
             }
 
+            if vk == 0x1B && voice::is_busy() {
+                t.voice_held_shortcut = None;
+                t.voice_press_started = None;
+                t.swallowed_vk = Some(vk);
+                voice::cancel_active();
+                return true;
+            }
+
             if vk == 0x1B && translate::is_busy() {
                 translate::cancel_active_translation();
             }
@@ -333,6 +376,41 @@ fn run_windows_ear_loop() {
                 reset_word(&mut t);
                 return false;
             };
+
+            if !snap.paused
+                && snap.voice_enabled
+                && !RECORDING_SHORTCUT.load(Ordering::Acquire)
+            {
+                if let Some(shortcut @ ParsedShortcut::Chord {
+                    ctrl: c,
+                    alt: a,
+                    shift: s,
+                    win: w,
+                    vk: target_vk,
+                }) = snap.voice_shortcut
+                {
+                    let (ctrl, alt, shift, win) = read_modifier_state();
+                    if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                        reset_word(&mut t);
+                        t.prev_was_word_char = false;
+                        t.swallowed_vk = Some(vk);
+                        if alt {
+                            send_alt_menu_mask();
+                        }
+                        if voice::is_recording() {
+                            t.voice_held_shortcut = None;
+                            t.voice_press_started = None;
+                            voice::stop_recording(gen);
+                        } else {
+                            t.voice_held_shortcut = Some(shortcut);
+                            t.voice_press_started = Some(std::time::Instant::now());
+                            t.voice_press_mode = snap.voice_trigger_mode.clone();
+                            voice::start_recording(cur_hwnd, t.last_click, gen);
+                        }
+                        return true;
+                    }
+                }
+            }
 
             if !snap.paused
                 && snap.translate_enabled
@@ -588,6 +666,25 @@ fn is_modifier_vk(vk: u32) -> bool {
         vk,
         0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
     )
+}
+
+#[cfg(windows)]
+fn is_shortcut_release_vk(vk: u32, shortcut: ParsedShortcut) -> bool {
+    let ParsedShortcut::Chord {
+        ctrl,
+        alt,
+        shift,
+        win,
+        vk: main_vk,
+    } = shortcut
+    else {
+        return false;
+    };
+    vk == main_vk
+        || (ctrl && matches!(vk, 0x11 | 0xA2 | 0xA3))
+        || (alt && matches!(vk, 0x12 | 0xA4 | 0xA5))
+        || (shift && matches!(vk, 0x10 | 0xA0 | 0xA1))
+        || (win && matches!(vk, 0x5B | 0x5C))
 }
 
 #[cfg(windows)]

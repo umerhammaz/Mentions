@@ -325,7 +325,7 @@ fn install_release(tag: &str, exe_url: &str, sha_url: Option<&str>) -> Result<()
     );
 
     for _ in 0..40 {
-        if !injector::is_busy() && !crate::translate::is_busy() {
+        if !injector::is_busy() && !crate::translate::is_busy() && !crate::voice::is_busy() {
             break;
         }
         thread::sleep(Duration::from_millis(50));
