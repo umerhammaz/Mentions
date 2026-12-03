@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+const RELEASES_LATEST_WEB_URL: &str =
+    "https://github.com/umerhammaz/Mentions/releases/latest";
+const REPO_DOWNLOAD_BASE: &str =
+    "https://github.com/umerhammaz/Mentions/releases/download";
 const RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/umerhammaz/Mentions/releases/latest";
 const MIN_EXE_BYTES: usize = 200 * 1024;
@@ -104,6 +108,14 @@ pub fn start_updater_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub) {
     });
 }
 
+pub fn check_now_sync() -> Value {
+    #[cfg(windows)]
+    {
+        let _ = check_now_internal(false, true);
+    }
+    status_json()
+}
+
 pub fn trigger_check(install_if_auto: bool) {
     #[cfg(windows)]
     thread::spawn(move || {
@@ -178,7 +190,114 @@ fn check_now_internal(allow_install: bool, quiet: bool) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn run_check_flow(allow_install: bool, quiet: bool) -> Result<(), String> {
+fn resolve_latest_via_web() -> Result<(String, String, Option<String>), String> {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpQueryOption,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_URL, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let (host, path) = split_https_url(RELEASES_LATEST_WEB_URL)?;
+    let agent: Vec<u16> = format!("Mentions-Daemon/{}\0", env!("CARGO_PKG_VERSION"))
+        .encode_utf16()
+        .collect();
+    let host_w: Vec<u16> = format!("{}\0", host).encode_utf16().collect();
+    let path_w: Vec<u16> = format!("{}\0", path).encode_utf16().collect();
+    let verb_w: Vec<u16> = "HEAD\0".encode_utf16().collect();
+
+    unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err("Could not open network session".to_string());
+        }
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 15_000);
+
+        let conn = WinHttpHandle(WinHttpConnect(
+            session.0,
+            host_w.as_ptr(),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        ));
+        if conn.0.is_null() {
+            return Err("Could not connect to GitHub".to_string());
+        }
+
+        let req = WinHttpHandle(WinHttpOpenRequest(
+            conn.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return Err("Could not create request".to_string());
+        }
+
+        if WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0
+            || WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0
+        {
+            return Err("Could not reach GitHub".to_string());
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len: u32 = 4;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut status as *mut u32).cast(),
+            &mut status_len,
+            std::ptr::null_mut(),
+        ) == 0
+            || status != 200
+        {
+            return Err(format!("GitHub returned HTTP {}", status));
+        }
+
+        let mut final_url = [0u16; 1024];
+        let mut url_bytes = (final_url.len() * 2) as u32;
+        if WinHttpQueryOption(
+            req.0,
+            WINHTTP_OPTION_URL,
+            final_url.as_mut_ptr().cast(),
+            &mut url_bytes,
+        ) == 0
+        {
+            return Err("Could not resolve latest release URL".to_string());
+        }
+        let chars = (url_bytes as usize / 2).min(final_url.len());
+        let resolved = String::from_utf16_lossy(&final_url[..chars])
+            .trim_end_matches('\0')
+            .to_string();
+        if !is_allowed_github_url(&resolved) {
+            return Err("Redirect blocked".to_string());
+        }
+        let raw_tag = resolved
+            .split_once("/releases/tag/")
+            .map(|(_, t)| t.split(['/', '?', '#']).next().unwrap_or("").trim())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "No release tag found".to_string())?;
+        let version = raw_tag.trim_start_matches(['v', 'V']).to_string();
+        if version.is_empty() {
+            return Err("Invalid release tag".to_string());
+        }
+        let exe_url = format!("{}/{}/mentions-daemon.exe", REPO_DOWNLOAD_BASE, raw_tag);
+        let sha_url = format!("{}/{}/mentions-daemon.exe.sha256", REPO_DOWNLOAD_BASE, raw_tag);
+        Ok((version, exe_url, Some(sha_url)))
+    }
+}
+
+#[cfg(windows)]
+fn resolve_latest_via_api() -> Result<(String, String, Option<String>), String> {
     let meta_bytes = http_get_bytes(
         RELEASES_LATEST_URL,
         Some("Accept: application/vnd.github.v3+json\r\n"),
@@ -194,12 +313,7 @@ fn run_check_flow(allow_install: bool, quiet: bool) -> Result<(), String> {
         .to_string();
 
     if tag.is_empty() || !is_newer(&tag, env!("CARGO_PKG_VERSION")) {
-        if let Ok(mut s) = status_cell().lock() {
-            s.available_version = None;
-            s.download_url = None;
-            s.sha256_url = None;
-        }
-        return Ok(());
+        return Ok((tag, String::new(), None));
     }
 
     let assets = release
@@ -226,6 +340,24 @@ fn run_check_flow(allow_install: bool, quiet: bool) -> Result<(), String> {
     }
 
     let exe_url = exe_url.ok_or_else(|| "Windows binary missing from release".to_string())?;
+    Ok((tag, exe_url, sha_url))
+}
+
+#[cfg(windows)]
+fn run_check_flow(allow_install: bool, quiet: bool) -> Result<(), String> {
+    let (tag, exe_url, sha_url) = match resolve_latest_via_web() {
+        Ok(found) => found,
+        Err(_) => resolve_latest_via_api()?,
+    };
+
+    if tag.is_empty() || !is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+        if let Ok(mut s) = status_cell().lock() {
+            s.available_version = None;
+            s.download_url = None;
+            s.sha256_url = None;
+        }
+        return Ok(());
+    }
 
     let prev_announced = status_cell()
         .lock()

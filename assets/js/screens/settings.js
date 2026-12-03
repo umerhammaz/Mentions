@@ -1344,18 +1344,16 @@ const screen = {
     }
 
     async function checkUpdateStatus() {
-      versionStatusSlot.textContent = "Checking GitHub...";
+      versionStatusSlot.textContent = "Checking for updates...";
       try {
-        await request("/api/update/check", { method: "POST" });
-        const res = await fetch("https://api.github.com/repos/umerhammaz/Mentions/releases/latest", {
-          headers: { Accept: "application/vnd.github.v3+json" },
-          cache: "no-store",
-        });
-        if (!res.ok) throw new Error();
-        const data = await res.json();
-        const latestTag = (data.tag_name || "").replace(/^v/, "");
+        const upd = await request("/api/update/check", { method: "POST", timeout: 15000 });
+        const latestTag = (upd?.availableVersion || "").replace(/^v/, "");
         const current = (state.health?.daemonVersion || "").replace(/^v/, "");
-        if (latestTag && current && isNewerVersion(latestTag, current)) {
+        if (upd?.installing) {
+          versionStatusSlot.textContent = latestTag ? `Installing v${latestTag}...` : "Installing update...";
+        } else if (upd?.lastError) {
+          versionStatusSlot.textContent = upd.lastError;
+        } else if (latestTag && current && isNewerVersion(latestTag, current)) {
           versionStatusSlot.replaceChildren(
             h("span", { style: { color: "var(--warning)", fontWeight: "600" } }, `v${latestTag} available (current: v${current})`),
             h("button", {
@@ -1383,11 +1381,11 @@ const screen = {
           );
         } else {
           versionStatusSlot.replaceChildren(
-            h("span", { style: { color: "var(--success)" } }, `Up to date (v${current || latestTag})`)
+            h("span", { style: { color: "var(--success)" } }, current ? `Up to date (v${current})` : "Up to date")
           );
         }
       } catch {
-        versionStatusSlot.textContent = "Could not reach GitHub.";
+        versionStatusSlot.textContent = "Could not check for updates.";
       }
     }
 

@@ -853,8 +853,11 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
 
     if path == "/api/update/check" && *req.method() == Method::Post {
         let auto = state.lock().unwrap().settings.auto_update;
-        crate::updater::trigger_check(auto);
-        let _ = send_json(req, 200, &origin, Some(crate::updater::status_json()));
+        let status = crate::updater::check_now_sync();
+        if auto && status.get("availableVersion").and_then(|v| v.as_str()).is_some() {
+            crate::updater::trigger_install();
+        }
+        let _ = send_json(req, 200, &origin, Some(status));
         return;
     }
 
