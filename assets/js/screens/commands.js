@@ -475,6 +475,7 @@ const routeScreen = {
           },
         },
         { label: "Edit command", onSelect: () => navigate(`/commands/${encodeURIComponent(c.id)}`) },
+        { label: "Version history", onSelect: () => navigate(`/commands/${encodeURIComponent(c.id)}?tab=history`) },
         { label: c.enabled ? "Pause command" : "Enable command", onSelect: () => toggleCommandEnabled(c) },
         { label: "Duplicate", onSelect: () => duplicateCommand(c) },
         { label: "Delete", danger: true, onSelect: () => confirmDelete(c) },
@@ -579,6 +580,7 @@ const routeScreen = {
         ),
         h("div", { class: "inspector__actions" },
           h("a", { class: "btn btn--primary btn--sm", href: `/commands/${encodeURIComponent(c.id)}` }, "Edit"),
+          h("a", { class: "btn btn--sm", href: `/commands/${encodeURIComponent(c.id)}?tab=history` }, "History"),
           h("button", {
             class: "btn btn--sm",
             type: "button",

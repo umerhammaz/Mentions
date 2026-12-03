@@ -22,6 +22,22 @@ pub struct CommandItem {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommandVersion {
+    pub rev: u64,
+    pub trigger: String,
+    pub text: String,
+    #[serde(rename = "savedAt")]
+    pub saved_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct CommandHistoryFile {
+    versions: Vec<CommandVersion>,
+}
+
+const HISTORY_MAX_VERSIONS: usize = 30;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CommandSummary {
     pub id: String,
@@ -574,6 +590,60 @@ impl AppState {
             tokens: self.tokens.clone(),
         };
         atomic_write_json(&self.data_dir.join("tokens.json"), &wrapper);
+    }
+
+    fn history_path(&self, id: &str) -> Option<PathBuf> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        Some(self.data_dir.join("history").join(format!("{}.json", id)))
+    }
+
+    pub fn load_command_history(&self, id: &str) -> Vec<CommandVersion> {
+        let Some(path) = self.history_path(id) else {
+            return Vec::new();
+        };
+        load_with_backup::<CommandHistoryFile>(&path)
+            .map(|f| f.versions)
+            .unwrap_or_default()
+    }
+
+    pub fn record_command_version(&self, prev: &CommandItem) {
+        let Some(path) = self.history_path(&prev.id) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut versions = load_with_backup::<CommandHistoryFile>(&path)
+            .map(|f| f.versions)
+            .unwrap_or_default();
+        let next_rev = versions.first().map(|v| v.rev + 1).unwrap_or(1);
+        versions.insert(
+            0,
+            CommandVersion {
+                rev: next_rev,
+                trigger: prev.trigger.clone(),
+                text: prev.text.clone(),
+                saved_at: iso_now(),
+            },
+        );
+        versions.truncate(HISTORY_MAX_VERSIONS);
+        atomic_write_compact_json(&path, &CommandHistoryFile { versions });
+    }
+
+    pub fn delete_command_history(&self, id: &str) {
+        let Some(path) = self.history_path(id) else {
+            return;
+        };
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.bak"));
+        let _ = fs::remove_file(path.with_extension("json.tmp"));
     }
 }
 

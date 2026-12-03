@@ -183,8 +183,9 @@ fn run_windows_ear_loop() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
         SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
-        LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const LLKHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
@@ -195,6 +196,7 @@ fn run_windows_ear_loop() {
         buffer: String,
         last_hwnd: isize,
         swallowed_vk: Option<u32>,
+        swallowed_mouse_vk: Option<u32>,
         prev_was_word_char: bool,
         word_id: u64,
         last_click: Option<(isize, i32, i32)>,
@@ -209,6 +211,7 @@ fn run_windows_ear_loop() {
             buffer: String::with_capacity(64),
             last_hwnd: 0,
             swallowed_vk: None,
+            swallowed_mouse_vk: None,
             prev_was_word_char: false,
             word_id: 0,
             last_click: None,
@@ -255,6 +258,102 @@ fn run_windows_ear_loop() {
         });
     }
 
+    fn check_voice_release(t: &mut HookTrack, vk: u32) -> bool {
+        let Some(held) = t.voice_held_shortcut else {
+            return false;
+        };
+        if !is_shortcut_release_vk(vk, held) {
+            return false;
+        }
+        t.voice_held_shortcut = None;
+        let started = t.voice_press_started.take();
+        let mode = t.voice_press_mode.as_str();
+        voice::is_recording()
+            && (mode == "hold"
+                || (mode == "smart"
+                    && started.is_some_and(|ts| ts.elapsed().as_millis() >= SMART_HOLD_THRESHOLD_MS)))
+    }
+
+    unsafe fn try_chord_shortcut(
+        t: &mut HookTrack,
+        snap: &HookSnapshot,
+        cur_hwnd: isize,
+        vk: u32,
+        gen_if_known: Option<u64>,
+        is_mouse: bool,
+    ) -> bool {
+        if snap.paused || RECORDING_SHORTCUT.load(Ordering::Acquire) {
+            return false;
+        }
+        let (ctrl, alt, shift, win) = read_modifier_state();
+        if snap.voice_enabled {
+            if let Some(
+                shortcut @ ParsedShortcut::Chord {
+                    ctrl: c,
+                    alt: a,
+                    shift: s,
+                    win: w,
+                    vk: target_vk,
+                },
+            ) = snap.voice_shortcut
+            {
+                if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                    let gen = gen_if_known
+                        .unwrap_or_else(|| INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1);
+                    reset_word(t);
+                    t.prev_was_word_char = false;
+                    if is_mouse {
+                        t.swallowed_mouse_vk = Some(vk);
+                    } else {
+                        t.swallowed_vk = Some(vk);
+                    }
+                    if alt {
+                        send_alt_menu_mask();
+                    }
+                    if voice::is_recording() {
+                        t.voice_held_shortcut = None;
+                        t.voice_press_started = None;
+                        voice::stop_recording(gen);
+                    } else {
+                        t.voice_held_shortcut = Some(shortcut);
+                        t.voice_press_started = Some(std::time::Instant::now());
+                        t.voice_press_mode = snap.voice_trigger_mode.clone();
+                        voice::start_recording(cur_hwnd, t.last_click, gen);
+                    }
+                    return true;
+                }
+            }
+        }
+        if snap.translate_enabled {
+            if let Some(ParsedShortcut::Chord {
+                ctrl: c,
+                alt: a,
+                shift: s,
+                win: w,
+                vk: target_vk,
+            }) = snap.translate_shortcut
+            {
+                if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                    let gen = gen_if_known
+                        .unwrap_or_else(|| INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1);
+                    reset_word(t);
+                    t.prev_was_word_char = false;
+                    if is_mouse {
+                        t.swallowed_mouse_vk = Some(vk);
+                    } else {
+                        t.swallowed_vk = Some(vk);
+                    }
+                    if alt {
+                        send_alt_menu_mask();
+                    }
+                    translate::trigger_translate_selection(cur_hwnd, t.last_click, gen, false);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     unsafe extern "system" fn keyboard_proc(
         code: i32,
         wparam: usize,
@@ -265,34 +364,18 @@ fn run_windows_ear_loop() {
         }
 
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        if kb.dwExtraInfo == SELF_STAMP
-            || (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
-        {
+        if kb.dwExtraInfo == SELF_STAMP {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
+        // Allow external software macros (mouse/keyboard software) to fire shortcuts, not @typing.
+        let is_injected = (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0;
 
         let vk = kb.vkCode;
         let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
         if is_up {
             let (swallow, should_stop_voice) = TRACK.with(|cell| {
                 let mut t = cell.borrow_mut();
-                let mut stop_voice = false;
-                if let Some(held) = t.voice_held_shortcut {
-                    if is_shortcut_release_vk(vk, held) {
-                        t.voice_held_shortcut = None;
-                        let started = t.voice_press_started.take();
-                        let mode = t.voice_press_mode.as_str();
-                        if voice::is_recording()
-                            && (mode == "hold"
-                                || (mode == "smart"
-                                    && started.is_some_and(|ts| {
-                                        ts.elapsed().as_millis() >= SMART_HOLD_THRESHOLD_MS
-                                    })))
-                        {
-                            stop_voice = true;
-                        }
-                    }
-                }
+                let stop_voice = check_voice_release(&mut t, vk);
                 let sw = if t.swallowed_vk == Some(vk) {
                     t.swallowed_vk = None;
                     true
@@ -327,8 +410,24 @@ fn run_windows_ear_loop() {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
-        let gen = INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
         let cur_hwnd = GetForegroundWindow() as isize;
+        if is_injected {
+            let snap = HOOK_SNAPSHOT
+                .get()
+                .and_then(|m| m.try_lock().ok().map(|g| Arc::clone(&*g)));
+            let swallow = snap.is_some_and(|snap| {
+                TRACK.with(|cell| {
+                    let mut t = cell.borrow_mut();
+                    try_chord_shortcut(&mut t, &snap, cur_hwnd, vk, None, false)
+                })
+            });
+            if swallow {
+                return 1;
+            }
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        let gen = INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
 
         let swallow = TRACK.with(|cell| {
             let mut t = cell.borrow_mut();
@@ -377,100 +476,33 @@ fn run_windows_ear_loop() {
                 return false;
             };
 
-            if !snap.paused
-                && snap.voice_enabled
-                && !RECORDING_SHORTCUT.load(Ordering::Acquire)
-            {
-                if let Some(shortcut @ ParsedShortcut::Chord {
-                    ctrl: c,
-                    alt: a,
-                    shift: s,
-                    win: w,
-                    vk: target_vk,
-                }) = snap.voice_shortcut
-                {
-                    let (ctrl, alt, shift, win) = read_modifier_state();
-                    if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
-                        reset_word(&mut t);
-                        t.prev_was_word_char = false;
-                        t.swallowed_vk = Some(vk);
-                        if alt {
-                            send_alt_menu_mask();
-                        }
-                        if voice::is_recording() {
-                            t.voice_held_shortcut = None;
-                            t.voice_press_started = None;
-                            voice::stop_recording(gen);
-                        } else {
-                            t.voice_held_shortcut = Some(shortcut);
-                            t.voice_press_started = Some(std::time::Instant::now());
-                            t.voice_press_mode = snap.voice_trigger_mode.clone();
-                            voice::start_recording(cur_hwnd, t.last_click, gen);
-                        }
-                        return true;
-                    }
-                }
+            if try_chord_shortcut(&mut t, &snap, cur_hwnd, vk, Some(gen), false) {
+                return true;
             }
 
             if !snap.paused
                 && snap.translate_enabled
                 && !RECORDING_SHORTCUT.load(Ordering::Acquire)
+                && matches!(snap.translate_shortcut, Some(ParsedShortcut::DoubleCtrlC))
             {
-                if let Some(shortcut) = snap.translate_shortcut {
-                    let (ctrl, alt, shift, win) = read_modifier_state();
-                    match shortcut {
-                        ParsedShortcut::Chord {
-                            ctrl: c,
-                            alt: a,
-                            shift: s,
-                            win: w,
-                            vk: target_vk,
-                        } if vk == target_vk
-                            && ctrl == c
-                            && alt == a
-                            && shift == s
-                            && win == w =>
-                        {
-                            reset_word(&mut t);
-                            t.prev_was_word_char = false;
-                            t.swallowed_vk = Some(vk);
-                            if alt {
-                                send_alt_menu_mask();
-                            }
-                            translate::trigger_translate_selection(
-                                cur_hwnd,
-                                t.last_click,
-                                gen,
-                                false,
-                            );
-                            return true;
-                        }
-                        ParsedShortcut::DoubleCtrlC
-                            if vk == 0x43 && ctrl && !alt && !shift && !win =>
-                        {
-                            let now = std::time::Instant::now();
-                            let is_second = t.last_ctrl_c.is_some_and(|(h, ts)| {
-                                h == cur_hwnd && now.duration_since(ts).as_millis() <= DOUBLE_COPY_WINDOW_MS
-                            });
-                            if is_second {
-                                t.last_ctrl_c = None;
-                                reset_word(&mut t);
-                                t.prev_was_word_char = false;
-                                t.swallowed_vk = Some(vk);
-                                translate::trigger_translate_selection(
-                                    cur_hwnd,
-                                    t.last_click,
-                                    gen,
-                                    true,
-                                );
-                                return true;
-                            }
-                            t.last_ctrl_c = Some((cur_hwnd, now));
-                        }
-                        _ => {
-                            t.last_ctrl_c = None;
-                        }
+                let (ctrl, alt, shift, win) = read_modifier_state();
+                if vk == 0x43 && ctrl && !alt && !shift && !win {
+                    let now = std::time::Instant::now();
+                    let is_second = t.last_ctrl_c.is_some_and(|(h, ts)| {
+                        h == cur_hwnd
+                            && now.duration_since(ts).as_millis() <= DOUBLE_COPY_WINDOW_MS
+                    });
+                    if is_second {
+                        t.last_ctrl_c = None;
+                        reset_word(&mut t);
+                        t.prev_was_word_char = false;
+                        t.swallowed_vk = Some(vk);
+                        translate::trigger_translate_selection(cur_hwnd, t.last_click, gen, true);
+                        return true;
                     }
+                    t.last_ctrl_c = Some((cur_hwnd, now));
+                } else {
+                    t.last_ctrl_c = None;
                 }
             }
 
@@ -612,6 +644,60 @@ fn run_windows_ear_loop() {
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+        if code >= 0 {
+            let msg = wparam as u32;
+            let mouse_ev = match msg {
+                WM_MBUTTONDOWN => Some((0x04u32, true)),
+                WM_MBUTTONUP => Some((0x04u32, false)),
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+                    let vk = match (ms.mouseData >> 16) & 0xFFFF {
+                        1 => Some(0x05u32),
+                        2 => Some(0x06u32),
+                        _ => None,
+                    };
+                    vk.map(|v| (v, msg == WM_XBUTTONDOWN))
+                }
+                _ => None,
+            };
+
+            if let Some((mouse_vk, is_down)) = mouse_ev {
+                if !is_down {
+                    let (swallow, should_stop_voice) = TRACK.with(|cell| {
+                        let mut t = cell.borrow_mut();
+                        let stop_voice = check_voice_release(&mut t, mouse_vk);
+                        let sw = if t.swallowed_mouse_vk == Some(mouse_vk) {
+                            t.swallowed_mouse_vk = None;
+                            true
+                        } else {
+                            false
+                        };
+                        (sw, stop_voice)
+                    });
+                    if should_stop_voice {
+                        voice::stop_recording(input_generation());
+                    }
+                    if swallow {
+                        return 1;
+                    }
+                } else {
+                    let cur_hwnd = GetForegroundWindow() as isize;
+                    let snap = HOOK_SNAPSHOT
+                        .get()
+                        .and_then(|m| m.try_lock().ok().map(|g| Arc::clone(&*g)));
+                    let swallow = snap.is_some_and(|snap| {
+                        TRACK.with(|cell| {
+                            let mut t = cell.borrow_mut();
+                            try_chord_shortcut(&mut t, &snap, cur_hwnd, mouse_vk, None, true)
+                        })
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+            }
+        }
+
         if code >= 0
             && (wparam == WM_LBUTTONDOWN as usize
                 || wparam == WM_RBUTTONDOWN as usize

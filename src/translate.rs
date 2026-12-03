@@ -258,7 +258,7 @@ pub fn parse_shortcut(raw: &str) -> Option<ParsedShortcut> {
     }
 
     let vk = key_vk?;
-    let is_fn_key = (0x70..=0x7B).contains(&vk) || vk == 0x13;
+    let is_fn_key = (0x70..=0x87).contains(&vk) || vk == 0x13 || matches!(vk, 0x04 | 0x05 | 0x06);
     let has_primary_mod = ctrl || alt || win;
 
     // Reject bare printable keys and Shift+<printable> so normal typing/capitals are never broken.
@@ -332,7 +332,7 @@ fn parse_key_vk(lower: &str) -> Option<u32> {
     }
     if let Some(num) = lower.strip_prefix('f') {
         if let Ok(n) = num.parse::<u32>() {
-            if (1..=12).contains(&n) {
+            if (1..=24).contains(&n) {
                 return Some(0x6F + n);
             }
         }
@@ -342,6 +342,9 @@ fn parse_key_vk(lower: &str) -> Option<u32> {
         "pause" => Some(0x13),
         "insert" | "ins" => Some(0x2D),
         "delete" | "del" => Some(0x2E),
+        "mouse3" | "mbutton" | "middleclick" => Some(0x04),
+        "mouse4" | "xbutton1" | "mouseback" => Some(0x05),
+        "mouse5" | "xbutton2" | "mouseforward" => Some(0x06),
         _ => None,
     }
 }
@@ -350,11 +353,14 @@ fn vk_to_label(vk: u32) -> Option<String> {
     match vk {
         0x41..=0x5A => Some(((vk as u8) as char).to_string()),
         0x30..=0x39 => Some(((vk as u8) as char).to_string()),
-        0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
+        0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
         0x20 => Some("Space".to_string()),
         0x13 => Some("Pause".to_string()),
         0x2D => Some("Insert".to_string()),
         0x2E => Some("Delete".to_string()),
+        0x04 => Some("Mouse3".to_string()),
+        0x05 => Some("Mouse4".to_string()),
+        0x06 => Some("Mouse5".to_string()),
         _ => None,
     }
 }

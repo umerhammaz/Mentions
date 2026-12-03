@@ -151,8 +151,8 @@
 
   .banners {
     width: 100%;
-    max-width: 1160px;
-    margin-inline: auto;
+    max-width: 1560px;
+    margin-inline: 0;
     padding: var(--space-4) var(--space-8) 0;
     display: flex;
     flex-direction: column;
@@ -165,8 +165,8 @@
   main {
     flex: 1;
     width: 100%;
-    max-width: 1160px;
-    margin-inline: auto;
+    max-width: 1560px;
+    margin-inline: 0;
     padding: var(--space-6) var(--space-8) var(--space-10);
     min-width: 0;
   }
@@ -189,6 +189,7 @@
     align-items: center;
     justify-content: center;
     max-width: 640px;
+    margin-inline: auto;
     padding: var(--space-6) var(--space-4);
   }
 

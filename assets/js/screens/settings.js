@@ -11,6 +11,8 @@ const TRANSLATE_SHORTCUT_PRESETS = [
   { id: "Alt+Shift+E", label: "Alt + Shift + E" },
   { id: "Ctrl+Shift+E", label: "Ctrl + Shift + E" },
   { id: "F8", label: "F8" },
+  { id: "Mouse4", label: "Mouse 4 (Back)" },
+  { id: "Mouse5", label: "Mouse 5 (Forward)" },
   { id: "DoubleCtrlC", label: "Double-tap Ctrl + C" },
 ];
 const VOICE_SHORTCUT_PRESETS = [
@@ -19,6 +21,8 @@ const VOICE_SHORTCUT_PRESETS = [
   { id: "Ctrl+Shift+V", label: "Ctrl + Shift + V" },
   { id: "F9", label: "F9" },
   { id: "F10", label: "F10" },
+  { id: "Mouse4", label: "Mouse 4 (Back)" },
+  { id: "Mouse5", label: "Mouse 5 (Forward)" },
 ];
 const VOICE_MODEL_PRESETS = [
   { id: "gemini-4-live", label: "gemini-4-live (Recommended)" },
@@ -80,7 +84,10 @@ const TARGET_LANGS = [
 function formatShortcutLabel(raw) {
   if (!raw) return "Ctrl + Alt + T";
   if (raw === "DoubleCtrlC") return "Double-tap Ctrl + C";
-  return raw.split("+").join(" + ");
+  return raw
+    .split("+")
+    .map((p) => p.replace(/^Mouse([3-5])$/, "Mouse $1"))
+    .join(" + ");
 }
 
 function keyEventToShortcut(e) {
@@ -88,13 +95,13 @@ function keyEventToShortcut(e) {
   let key = null;
   if (/^Key([A-Z])$/.test(code)) key = code.slice(3);
   else if (/^Digit([0-9])$/.test(code)) key = code.slice(5);
-  else if (/^F([1-9]|1[0-2])$/.test(code)) key = code;
+  else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) key = code;
   else if (code === "Space") key = "Space";
   else if (code === "Pause") key = "Pause";
   else if (code === "Insert") key = "Insert";
   if (!key) return null;
 
-  const isFn = /^F([1-9]|1[0-2])$/.test(key) || key === "Pause";
+  const isFn = /^F([1-9]|1[0-9]|2[0-4])$/.test(key) || key === "Pause";
   if (!isFn && !e.ctrlKey && !e.altKey && !e.metaKey) {
     return { error: "Include Ctrl or Alt (plain Shift + letter would break capital typing)." };
   }
@@ -108,6 +115,34 @@ function keyEventToShortcut(e) {
   if (e.metaKey) parts.push("Win");
   parts.push(key);
   return { value: parts.join("+") };
+}
+
+function mouseEventToShortcut(e) {
+  const map = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" };
+  const btn = map[e.button];
+  if (!btn) return null;
+  const parts = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Win");
+  parts.push(btn);
+  return { value: parts.join("+") };
+}
+
+function blockAuxMouseNav(durationMs = 350) {
+  const block = (ev) => {
+    if (ev.button === 1 || ev.button === 3 || ev.button === 4) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  };
+  window.addEventListener("mouseup", block, true);
+  window.addEventListener("auxclick", block, true);
+  setTimeout(() => {
+    window.removeEventListener("mouseup", block, true);
+    window.removeEventListener("auxclick", block, true);
+  }, durationMs);
 }
 
 const screen = {
@@ -147,13 +182,14 @@ const screen = {
       };
     }
 
-    const cards = [];
+    const cards = new Map();
     const savedAt = {};
 
     function card(id, title, bodyFn) {
       const status = h("span", { class: "settings__status", role: "status" }, savedAt[id] ? `Saved ${formatDate(savedAt[id])}` : "");
       const body = bodyFn(status);
-      cards.push(
+      cards.set(
+        id,
         h("div", { class: "settings__card", id },
           h("header", { class: "settings__section-head" },
             h("h2", { class: "t-title" }, title),
@@ -380,6 +416,19 @@ const screen = {
         },
       }, "Record shortcut");
 
+      async function applyRecordedTranslateShortcut(value) {
+        stopRecordShortcut();
+        const res = await save({ translateShortcut: value }, "translation", status);
+        if (res?.translateShortcut) {
+          settings.translateShortcut = res.translateShortcut;
+          shortcutBadge.textContent = formatShortcutLabel(res.translateShortcut);
+          presetSelect.value = TRANSLATE_SHORTCUT_PRESETS.some((p) => p.id === res.translateShortcut)
+            ? res.translateShortcut
+            : "";
+          shortcutHint.textContent = "Select text in any text box and press this shortcut to translate.";
+        }
+      }
+
       const onRecordKeydown = async (e) => {
         if (!isRecordingShortcut) return;
         e.preventDefault();
@@ -391,31 +440,34 @@ const screen = {
         if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
         const parsed = keyEventToShortcut(e);
         if (!parsed) {
-          shortcutHint.textContent = "Use letters, numbers, Space, or F1–F12 with Ctrl or Alt.";
+          shortcutHint.textContent = "Use keys with Ctrl/Alt, F1–F24, or Mouse 3/4/5.";
           return;
         }
         if (parsed.error) {
           shortcutHint.textContent = parsed.error;
           return;
         }
-        stopRecordShortcut();
-        const res = await save({ translateShortcut: parsed.value }, "translation", status);
-        if (res?.translateShortcut) {
-          settings.translateShortcut = res.translateShortcut;
-          shortcutBadge.textContent = formatShortcutLabel(res.translateShortcut);
-          presetSelect.value = TRANSLATE_SHORTCUT_PRESETS.some((p) => p.id === res.translateShortcut)
-            ? res.translateShortcut
-            : "";
-          shortcutHint.textContent = "Select text in any text box and press this shortcut to translate.";
-        }
+        await applyRecordedTranslateShortcut(parsed.value);
+      };
+
+      const onRecordMousedown = async (e) => {
+        if (!isRecordingShortcut) return;
+        const parsed = mouseEventToShortcut(e);
+        if (!parsed) return;
+        e.preventDefault();
+        e.stopPropagation();
+        blockAuxMouseNav();
+        await applyRecordedTranslateShortcut(parsed.value);
       };
 
       function startRecordShortcut() {
+        stopRecordVoiceShortcut();
         isRecordingShortcut = true;
-        recordBtn.textContent = "Press keys... (Esc to cancel)";
-        shortcutHint.textContent = "Press your desired key combination now (e.g. Ctrl + Alt + T or Alt + Shift + E).";
+        recordBtn.textContent = "Press keys or Mouse 3/4/5...";
+        shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro (map button 6+ to F13–F24). Esc cancels.";
         request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
         window.addEventListener("keydown", onRecordKeydown, true);
+        window.addEventListener("mousedown", onRecordMousedown, true);
       }
 
       stopRecordShortcut = () => {
@@ -423,6 +475,7 @@ const screen = {
         isRecordingShortcut = false;
         recordBtn.textContent = "Record shortcut";
         window.removeEventListener("keydown", onRecordKeydown, true);
+        window.removeEventListener("mousedown", onRecordMousedown, true);
         request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
       };
 
@@ -546,12 +599,12 @@ const screen = {
             save({ translateShowFeedback: checked }, "translation", status);
           })
         ),
-        h("div", { class: "settings__row" },
-          h("div", { class: "settings__row-text", style: { flex: "1" } },
+        h("div", { class: "settings__row settings__row--stack" },
+          h("div", { class: "settings__row-text" },
             h("span", { class: "t-body" }, "Test translation"),
             testOutput
           ),
-          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap", flex: "1", justifyContent: "flex-end" } },
+          h("div", { class: "settings__field-row" },
             testInput,
             testBtn
           )
@@ -601,6 +654,19 @@ const screen = {
         },
       }, "Record shortcut");
 
+      async function applyRecordedVoiceShortcut(value) {
+        stopRecordVoiceShortcut();
+        const res = await save({ voiceShortcut: value }, "voice", status);
+        if (res?.voiceShortcut) {
+          settings.voiceShortcut = res.voiceShortcut;
+          shortcutBadge.textContent = formatShortcutLabel(res.voiceShortcut);
+          presetSelect.value = VOICE_SHORTCUT_PRESETS.some((p) => p.id === res.voiceShortcut)
+            ? res.voiceShortcut
+            : "";
+          shortcutHint.textContent = "Tap for hands-free toggle, or hold while speaking and release to paste.";
+        }
+      }
+
       const onRecordVoiceKeydown = async (e) => {
         if (!isRecordingVoiceShortcut) return;
         e.preventDefault();
@@ -612,31 +678,33 @@ const screen = {
         if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
         const parsed = keyEventToShortcut(e);
         if (!parsed) {
-          shortcutHint.textContent = "Use letters, numbers, Space, or F1–F12 with Ctrl or Alt.";
+          shortcutHint.textContent = "Use keys with Ctrl/Alt, F1–F24, or Mouse 3/4/5.";
           return;
         }
         if (parsed.error) {
           shortcutHint.textContent = parsed.error;
           return;
         }
-        stopRecordVoiceShortcut();
-        const res = await save({ voiceShortcut: parsed.value }, "voice", status);
-        if (res?.voiceShortcut) {
-          settings.voiceShortcut = res.voiceShortcut;
-          shortcutBadge.textContent = formatShortcutLabel(res.voiceShortcut);
-          presetSelect.value = VOICE_SHORTCUT_PRESETS.some((p) => p.id === res.voiceShortcut)
-            ? res.voiceShortcut
-            : "";
-          shortcutHint.textContent = "Tap for hands-free toggle, or hold while speaking and release to paste.";
-        }
+        await applyRecordedVoiceShortcut(parsed.value);
+      };
+
+      const onRecordVoiceMousedown = async (e) => {
+        if (!isRecordingVoiceShortcut) return;
+        const parsed = mouseEventToShortcut(e);
+        if (!parsed) return;
+        e.preventDefault();
+        e.stopPropagation();
+        blockAuxMouseNav();
+        await applyRecordedVoiceShortcut(parsed.value);
       };
 
       function startRecordVoiceShortcut() {
         isRecordingVoiceShortcut = true;
-        recordBtn.textContent = "Press keys... (Esc to cancel)";
-        shortcutHint.textContent = "Press your desired voice shortcut (e.g. Ctrl + Alt + V or F9).";
+        recordBtn.textContent = "Press keys or Mouse 3/4/5...";
+        shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro (map button 6+ to F13–F24). Esc cancels.";
         request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
         window.addEventListener("keydown", onRecordVoiceKeydown, true);
+        window.addEventListener("mousedown", onRecordVoiceMousedown, true);
       }
 
       stopRecordVoiceShortcut = () => {
@@ -644,6 +712,7 @@ const screen = {
         isRecordingVoiceShortcut = false;
         recordBtn.textContent = "Record shortcut";
         window.removeEventListener("keydown", onRecordVoiceKeydown, true);
+        window.removeEventListener("mousedown", onRecordVoiceMousedown, true);
         request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
       };
 
@@ -751,12 +820,12 @@ const screen = {
             save({ voiceEnabled: checked }, "voice", status);
           })
         ),
-        h("div", { class: "settings__row" },
-          h("div", { class: "settings__row-text", style: { flex: "1" } },
+        h("div", { class: "settings__row settings__row--stack" },
+          h("div", { class: "settings__row-text" },
             h("span", { class: "t-body" }, "Gemini API key"),
             keyStatus
           ),
-          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap", flex: "1", justifyContent: "flex-end" } },
+          h("div", { class: "settings__field-row" },
             keyInput,
             saveKeyBtn,
             clearKeyBtn,
@@ -1237,9 +1306,16 @@ const screen = {
       )
     ]);
 
+    const leftIds = ["expansion", "translation", "startup", "data"];
+    const rightIds = ["voice", "connection", "pairing", "diagnostics"];
+    const pick = (ids) => ids.map((id) => cards.get(id)).filter(Boolean);
+
     container.replaceChildren(
       h("h1", { id: "settings-h", class: "t-headline" }, "Settings"),
-      ...cards
+      h("div", { class: "settings__grid" },
+        h("div", { class: "settings__col" }, ...pick(leftIds)),
+        h("div", { class: "settings__col" }, ...pick(rightIds))
+      )
     );
 
     if (loadErr) {

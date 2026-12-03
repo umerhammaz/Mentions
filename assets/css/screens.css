@@ -111,8 +111,8 @@
   }
   .cmds__split {
     display: grid;
-    grid-template-columns: minmax(320px, 1fr) minmax(340px, 440px);
-    gap: var(--space-5);
+    grid-template-columns: minmax(320px, 1fr) minmax(360px, 560px);
+    gap: var(--space-6);
     align-items: start;
   }
   .tab-select {
@@ -249,7 +249,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
-    max-width: 980px;
+    max-width: 1400px;
   }
   .editor--full {
     position: fixed;
@@ -368,22 +368,183 @@
     padding-top: var(--space-4);
   }
 
+  .history {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    gap: var(--space-4);
+    align-items: start;
+  }
+  .history__empty {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-5);
+    background: var(--surface-container);
+    border-radius: var(--radius-sharp);
+  }
+  .history__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    max-height: 416px;
+    overflow-y: auto;
+    background: var(--surface-container);
+    padding: var(--space-2);
+    border-radius: var(--radius-sharp);
+  }
+  .history__item {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    width: 100%;
+    text-align: start;
+    min-height: max(52px, var(--hit-min));
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sharp);
+    color: var(--on-surface-variant);
+  }
+  .history__item:hover {
+    background: var(--surface-container-high);
+    color: var(--on-surface);
+  }
+  .history__item[aria-selected="true"] {
+    background: var(--surface-container-high);
+    color: var(--on-surface);
+    font-weight: 600;
+  }
+  .history__item[aria-selected="true"]::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: var(--space-2);
+    bottom: var(--space-2);
+    width: 2px;
+    background: var(--accent);
+  }
+  .history__item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .history__detail {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    min-width: 0;
+    background: var(--surface-container);
+    padding: var(--space-4);
+    border-radius: var(--radius-sharp);
+  }
+  .history__detail .segmented {
+    background: var(--surface);
+  }
+  .history__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .history__meta {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+  .history__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+  .history__diff {
+    max-height: 360px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: var(--fs-mono);
+    line-height: var(--lh-mono);
+    background: var(--surface);
+    padding: var(--space-2) 0;
+    border-radius: var(--radius-sharp);
+  }
+  .history__raw {
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--on-surface);
+  }
+  .diff-line {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr);
+    padding-inline: var(--space-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .diff-line__mark {
+    user-select: none;
+    font-weight: 600;
+    text-align: center;
+    color: var(--on-surface-variant);
+  }
+  .diff-line--add {
+    background: var(--success-container);
+  }
+  .diff-line--add .diff-line__mark {
+    color: var(--success);
+  }
+  .diff-line--del {
+    background: var(--danger-container);
+  }
+  .diff-line--del .diff-line__mark {
+    color: var(--danger);
+  }
+
   .settings {
     display: flex;
     flex-direction: column;
-    gap: var(--space-8);
-    max-width: 820px;
+    gap: var(--space-5);
+    width: 100%;
+  }
+  .settings__grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-5);
+    align-items: start;
+  }
+  .settings__col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+    min-width: 0;
   }
   .settings__card {
-    padding: 0;
-    background: transparent;
+    padding: var(--space-5);
+    background: var(--surface-container);
     border: 0;
+    border-radius: var(--radius-sharp);
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
   }
+  .settings__card .input,
+  .settings__card .textarea,
+  .settings__card .segmented,
+  .settings__card .tag-btn {
+    background: var(--surface);
+  }
+  .settings__card .btn:not(.btn--primary):not(.btn--danger):not(.btn--quiet) {
+    background: var(--surface-container-high);
+  }
+  .settings__card .btn:not(.btn--primary):not(.btn--danger):not(.btn--quiet):hover {
+    background: color-mix(in oklab, var(--on-surface) 10%, var(--surface-container-high));
+  }
   .settings__details {
-    background: var(--surface-container);
+    background: var(--surface);
     border-radius: var(--radius-sharp);
     padding: var(--space-4);
   }
@@ -391,7 +552,7 @@
   .settings__details .textarea,
   .settings__details .segmented,
   .settings__details .tag-btn {
-    background: var(--surface);
+    background: var(--surface-container);
   }
   .settings__summary {
     display: flex;
@@ -416,6 +577,17 @@
     display: flex;
     justify-content: space-between;
     gap: var(--space-4);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .settings__row--stack {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-3);
+  }
+  .settings__field-row {
+    display: flex;
+    gap: var(--space-2);
     align-items: center;
     flex-wrap: wrap;
   }
@@ -512,6 +684,12 @@
     text-transform: uppercase;
   }
 
+  @media (max-width: 1279px) {
+    .settings__grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
   @media (max-width: 1039px) {
     .cmds__split {
       grid-template-columns: 1fr;
@@ -523,7 +701,8 @@
 
   @media (max-width: 720px) {
     .editor__meta-row,
-    .editor__panes--split {
+    .editor__panes--split,
+    .history {
       grid-template-columns: 1fr;
     }
     .editor--full {

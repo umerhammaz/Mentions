@@ -493,7 +493,12 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                         Some(trimmed.to_string())
                     };
                 }
+                let prev = Arc::clone(&s.commands[idx]);
+                let content_changed = prev.text != next.text || prev.trigger != next.trigger;
                 next.updated_at = store::iso_now();
+                if content_changed {
+                    s.record_command_version(&prev);
+                }
                 let updated = s.replace_command_at(idx, next);
                 let summary = store::summarize_command(&updated);
                 s.save_commands();
@@ -511,6 +516,7 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                     return;
                 };
                 s.remove_command_at(idx);
+                s.delete_command_history(id);
                 s.save_commands();
                 crate::hook::refresh_hook_snapshot(&s);
                 drop(s);
@@ -518,6 +524,69 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                 ws_hub.broadcast(&json!({ "type": "command.deleted", "id": id }));
                 let _ = send_json(req, 204, &origin, None);
                 return;
+            }
+        } else if let Some(cmd_id) = id.strip_suffix("/history") {
+            if !cmd_id.is_empty() && !cmd_id.contains('/') && *req.method() == Method::Get {
+                let s = state.lock().unwrap();
+                if s.get_command_by_id(cmd_id).is_none() {
+                    let _ = send_json(req, 404, &origin, Some(json!({ "code": "E_NOT_FOUND" })));
+                    return;
+                }
+                let versions = s.load_command_history(cmd_id);
+                let _ = send_json(req, 200, &origin, Some(json!({ "versions": versions })));
+                return;
+            }
+        } else if let Some((cmd_id, tail)) = id.split_once("/history/") {
+            if let Some(rev_str) = tail.strip_suffix("/restore") {
+                if !cmd_id.is_empty() && !cmd_id.contains('/') && *req.method() == Method::Post {
+                    let Ok(rev) = rev_str.parse::<u64>() else {
+                        let _ = send_json(
+                            req,
+                            422,
+                            &origin,
+                            Some(json!({
+                                "code": "E_VALIDATION",
+                                "message": "Invalid version number"
+                            })),
+                        );
+                        return;
+                    };
+                    let mut s = state.lock().unwrap();
+                    let Some(idx) = s.get_index_by_id(cmd_id) else {
+                        let _ = send_json(req, 404, &origin, Some(json!({ "code": "E_NOT_FOUND" })));
+                        return;
+                    };
+                    let history = s.load_command_history(cmd_id);
+                    let Some(target) = history.into_iter().find(|v| v.rev == rev) else {
+                        let _ = send_json(req, 404, &origin, Some(json!({ "code": "E_NOT_FOUND" })));
+                        return;
+                    };
+                    let prev = Arc::clone(&s.commands[idx]);
+                    if prev.text != target.text {
+                        s.record_command_version(&prev);
+                    }
+                    let mut next = (*prev).clone();
+                    next.text = target.text;
+                    next.updated_at = store::iso_now();
+                    let updated = s.replace_command_at(idx, next);
+                    let summary = store::summarize_command(&updated);
+                    let versions = s.load_command_history(cmd_id);
+                    s.save_commands();
+                    crate::hook::refresh_hook_snapshot(&s);
+                    drop(s);
+
+                    ws_hub.broadcast(&json!({ "type": "command.upserted", "command": summary }));
+                    let _ = send_json(
+                        req,
+                        200,
+                        &origin,
+                        Some(json!({
+                            "command": updated.as_ref(),
+                            "versions": versions
+                        })),
+                    );
+                    return;
+                }
             }
         }
     }
