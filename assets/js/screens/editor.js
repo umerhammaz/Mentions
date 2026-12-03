@@ -1,4 +1,4 @@
-import { h, useIcon } from "../dom.js";
+import { h, useIcon, bindScrollCue } from "../dom.js";
 import { state, set, emit, commandBodyCache } from "../store.js";
 import { request, ApiError } from "../api.js";
 import { navigate } from "../router.js";
@@ -90,6 +90,7 @@ export async function renderEditor({ root, params }, { mode }) {
   const textErrSlot = h("div");
   const hintLine = h("div", { class: "editor__hint" });
   const previewHost = h("div", { class: "preview", hidden: true });
+  const syncPreviewCue = bindScrollCue(previewHost);
   const previewMoreSlot = h("div", { hidden: true });
   const panesHost = h("div", { class: "editor__panes" });
   const statsLabel = h("span", { class: "t-caption t-mono" });
@@ -417,6 +418,7 @@ export async function renderEditor({ root, params }, { mode }) {
       previewMoreSlot.hidden = true;
       previewMoreSlot.replaceChildren();
     }
+    requestAnimationFrame(syncPreviewCue);
   }
 
   function setFieldError(id, msg) {

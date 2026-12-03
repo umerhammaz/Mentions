@@ -55,12 +55,59 @@ export function patchList(parent, items, { key, create, update }) {
   for (const [k, el] of existing) if (!seen.has(k)) el.remove();
 }
 
-export function useIcon(id) {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("class", "icon");
-  svg.setAttribute("aria-hidden", "true");
-  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  use.setAttribute("href", `/assets/icons.svg#${id}`);
-  svg.append(use);
-  return svg;
+const PHOSPHOR_CDN = "https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/regular";
+const PHOSPHOR_MAP = {
+  list: "list",
+  sliders: "sliders",
+  plus: "plus",
+  more: "dots-three",
+  check: "check",
+  pause: "pause",
+  play: "play",
+  alert: "warning",
+  info: "info",
+  x: "x",
+  copy: "copy",
+  "chevron-down": "caret-down",
+  "sort-asc": "sort-ascending",
+  "sort-desc": "sort-descending",
+  "status-ok": "check-circle",
+  "status-warn": "warning-circle",
+  "status-pause": "pause-circle",
+  "status-wait": "circle-dashed",
+};
+
+export function useIcon(id, size = "") {
+  const name = PHOSPHOR_MAP[id] || id;
+  const el = document.createElement("span");
+  el.className = size ? `icon icon--${size} icon--ph` : "icon icon--ph";
+  el.setAttribute("aria-hidden", "true");
+  el.style.setProperty("--ph-src", `url("${PHOSPHOR_CDN}/${name}.svg")`);
+  return el;
+}
+
+export function bindScrollCue(el) {
+  if (!el) return () => {};
+  el.classList.add("scroll-cue");
+  let glided = false;
+  const sync = () => {
+    const overflow = el.scrollHeight > el.clientHeight + 1;
+    if (!overflow) {
+      el.removeAttribute("data-scroll-top");
+      el.removeAttribute("data-scroll-bottom");
+      return;
+    }
+    if (!glided) {
+      glided = true;
+      el.classList.add("scroll-cue--glide");
+      el.addEventListener("animationend", () => el.classList.remove("scroll-cue--glide"), { once: true });
+    }
+    if (el.scrollTop <= 1) el.removeAttribute("data-scroll-top");
+    else el.setAttribute("data-scroll-top", "true");
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 1) el.removeAttribute("data-scroll-bottom");
+    else el.setAttribute("data-scroll-bottom", "true");
+  };
+  el.addEventListener("scroll", sync, { passive: true });
+  requestAnimationFrame(sync);
+  return sync;
 }

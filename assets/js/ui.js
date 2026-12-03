@@ -29,9 +29,19 @@ function chipFor(hState) {
     unknown: "neutral",
     connecting: "neutral",
   };
+  const iconMap = {
+    online: "status-ok",
+    paused: "status-pause",
+    demo: "info",
+    offline: "status-warn",
+    unpaired: "status-warn",
+    "version-mismatch": "status-warn",
+    unknown: "status-wait",
+    connecting: "status-wait",
+  };
   const tone = toneMap[s] || "neutral";
   return h("span", { class: `chip chip--${tone}`, role: "status" },
-    h("span", { class: "chip__dot" }),
+    useIcon(iconMap[s] || "status-wait", "sm"),
     h("span", null, labelMap[s] || s)
   );
 }

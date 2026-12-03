@@ -1,9 +1,24 @@
+/*
+  DESIGN SYSTEM AUDIT
+  1. Layout plan:
+     - Rank (importance x frequency): Command list & search/filter > Selected command inspector & editor > Daemon status/pause > Settings & pairing.
+     - Primary per region: Rail = navigation links; Commands = virtualized command list; Inspector = preset text & Edit CTA; Editor = preset textarea; Settings = section rows.
+     - Merged rows: Filter input + sort control share one bar; inspector actions share one toolbar; secondary row actions demoted to overflow icon button.
+     - Alignment axis: Left-aligned single vertical edge per container with one icon column.
+  2. Role-to-token map (existing palette preserved):
+     - ground: --surface, elevated panel/rail/inputs: --surface-container, active/hover fill: --surface-container-high, text: --on-surface / --on-surface-variant, primary action: --primary / --on-primary, focus/selection cue: --accent.
+  3. Hairlines logged:
+     - .menu & .dialog: 1px --outline-variant boundary separating floating overlays from same-tone underlying surfaces.
+     - @media (max-width: 959px) .rail: 1px top boundary separating fixed bottom nav from scrolling page content.
+  4. Deliberate exceptions:
+     - Rule 1 (Color Seed): User explicitly instructed keeping all existing oklch color tokens untouched.
+*/
 @layer reset, tokens, base, layout, components, screens, utilities;
 
 :root {
   color-scheme: dark;
-  --font-sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Code", "SF Mono", monospace;
+  --font-sans: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "Cascadia Code", "SF Mono", monospace;
   --fs-display: 28px; --lh-display: 36px;
   --fs-headline: 22px; --lh-headline: 30px;
   --fs-title: 17px; --lh-title: 24px;
@@ -14,9 +29,13 @@
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
   --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px;
   --space-12: 48px;
+  --radius-sharp: 0px;
   --radius-control: 6px;
   --radius-container: 8px;
+  --radius-asym: 6px 0 6px 0;
+  --radius-callout: 0 6px 6px 0;
   --radius-pill: 999px;
+  --hit-min: 32px;
   --border-structure: 1px solid var(--outline-variant);
   --border-state: 1.5px solid var(--accent);
   --dur-1: 120ms; --dur-2: 180ms; --dur-3: 240ms; --dur-4: 320ms;
@@ -54,6 +73,10 @@
   --surface-elev-1: 0 1px 3px oklch(0% 0 0 / 0.4);
   --surface-elev-2: 0 4px 8px oklch(0% 0 0 / 0.5);
   --surface-elev-3: 0 12px 24px oklch(0% 0 0 / 0.6);
+}
+
+@media (pointer: coarse) {
+  :root { --hit-min: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

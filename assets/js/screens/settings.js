@@ -1066,11 +1066,8 @@ const screen = {
             },
           }, "Reset parameters to defaults");
 
-          return h("details", { style: { borderTop: "var(--border-structure)", paddingTop: "var(--space-3)" } },
-            h("summary", {
-              class: "t-label",
-              style: { cursor: "pointer", fontWeight: "600", color: "var(--on-surface)" },
-            }, "Advanced prompt & model parameters"),
+          return h("details", { class: "settings__details" },
+            h("summary", { class: "t-label settings__summary" }, "Advanced prompt & model parameters"),
             h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", marginTop: "var(--space-4)" } },
               h("div", { class: "settings__row" },
                 h("div", { class: "settings__row-text" },

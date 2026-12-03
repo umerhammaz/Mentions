@@ -8,12 +8,11 @@
   .rail {
     width: var(--rail-w);
     flex: none;
-    border-right: var(--border-structure);
-    padding: var(--space-5) var(--space-3) var(--space-4);
+    padding: var(--space-6) var(--space-3) var(--space-4);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: var(--space-4);
+    gap: var(--space-6);
     background: var(--surface-container);
     position: fixed;
     top: 0;
@@ -21,20 +20,21 @@
     bottom: 0;
     z-index: 30;
     overflow-y: auto;
+    scrollbar-width: none;
   }
+  .rail::-webkit-scrollbar { display: none; }
 
   .rail__top {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-6);
   }
 
   .rail__brand {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: var(--space-1) var(--space-2) var(--space-4);
-    border-bottom: var(--border-structure);
+    padding: var(--space-1) var(--space-2) var(--space-2);
   }
 
   .rail__brand-link {
@@ -75,8 +75,9 @@
     display: flex;
     align-items: center;
     gap: var(--space-3);
+    min-height: max(36px, var(--hit-min));
     padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius-control);
+    border-radius: var(--radius-sharp);
     color: var(--on-surface-variant);
     font-size: var(--fs-label);
     font-weight: 500;
@@ -84,19 +85,28 @@
     transition: background var(--dur-1) var(--ease-standard), color var(--dur-1) var(--ease-standard);
   }
   .rail__link:hover {
-    background: color-mix(in oklab, var(--on-surface) 8%, transparent);
+    background: var(--surface-container-high);
     color: var(--on-surface);
+    font-weight: 600;
   }
   .rail__link[aria-current="page"] {
     background: var(--surface-container-high);
     color: var(--on-surface);
     font-weight: 600;
   }
+  .rail__link[aria-current="page"]::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: var(--space-2);
+    bottom: var(--space-2);
+    width: 2px;
+    background: var(--accent);
+  }
 
   .rail__footer {
-    padding-top: var(--space-3);
+    padding-top: var(--space-4);
     padding-inline: var(--space-1);
-    border-top: var(--border-structure);
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -232,9 +242,18 @@
       flex: 1;
       justify-content: center;
       flex-direction: column;
-      gap: 2px;
+      gap: var(--space-1);
+      min-height: max(44px, var(--hit-min));
       font-size: var(--fs-caption);
       padding: var(--space-1) var(--space-2);
+    }
+    .rail__link[aria-current="page"]::before {
+      left: var(--space-4);
+      right: var(--space-4);
+      top: auto;
+      bottom: 0;
+      width: auto;
+      height: 2px;
     }
     .rail__footer {
       padding-top: 0;

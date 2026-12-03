@@ -1,4 +1,4 @@
-import { h } from "../dom.js";
+import { h, useIcon, bindScrollCue } from "../dom.js";
 import { state, set, on as onState, emit, commandBodyCache } from "../store.js";
 import { route, navigate } from "../router.js";
 import { request } from "../api.js";
@@ -95,6 +95,7 @@ const routeScreen = {
     let renderVersion = 0;
     let lastSliceKey = "";
     let listScrollEl = null;
+    let syncListScrollCue = null;
     let spacerEl = null;
     let viewportEl = null;
     let inspectorEl = null;
@@ -281,7 +282,11 @@ const routeScreen = {
             renderBodyOnly(true);
             searchInputEl.focus();
           },
-        }, "×");
+        }, useIcon("x", "sm"));
+        const renderSortContent = (isDesc) => [
+          useIcon(isDesc ? "sort-desc" : "sort-asc", "sm"),
+          h("span", null, "Shortcut"),
+        ];
         const desc = state.ui.sort === "-trigger";
         const sortBtn = h("button", {
           class: "btn",
@@ -289,10 +294,10 @@ const routeScreen = {
           onClick: () => {
             const nextDesc = state.ui.sort !== "-trigger";
             set("ui", { ...state.ui, sort: nextDesc ? "-trigger" : "trigger" });
-            sortBtn.textContent = nextDesc ? "⌨ Shortcut ▼" : "⌨ Shortcut ▲";
+            sortBtn.replaceChildren(...renderSortContent(nextDesc));
             renderBodyOnly(true);
           },
-        }, desc ? "⌨ Shortcut ▼" : "⌨ Shortcut ▲");
+        }, ...renderSortContent(desc));
         tabsHostEl = h("div", { class: "cmds__tabs" });
         controlsSlot.replaceChildren(
           h("div", { class: "cmds__search-bar" },
@@ -514,7 +519,7 @@ const routeScreen = {
           h("div", { class: "cmd-row__top" },
             h("span", { class: "code-token" }, c.trigger),
             c.group ? h("span", { class: "cmd-row__group" }, c.group) : null,
-            !c.enabled ? h("span", { class: "chip chip--warning" }, h("span", { class: "chip__dot" }), "Paused") : null
+            !c.enabled ? h("span", { class: "chip chip--warning" }, useIcon("status-pause", "sm"), "Paused") : null
           ),
           h("div", { class: "cmd-row__preview" }, meta.preview)
         ),
@@ -566,7 +571,7 @@ const routeScreen = {
               c.group ? h("span", { class: "cmd-row__group" }, c.group) : null
             ),
             h("span", { class: `chip ${c.enabled ? "chip--success" : "chip--warning"}` },
-              h("span", { class: "chip__dot" }),
+              useIcon(c.enabled ? "status-ok" : "status-pause", "sm"),
               c.enabled ? "Active" : "Paused"
             )
           ),
@@ -613,13 +618,16 @@ const routeScreen = {
         )
       );
 
+      const syncPreviewCue = bindScrollCue(preEl);
       if (cachedText === null) {
         loadCommandBody(c).then((fullText) => {
           if (seq !== inspectorSeq || !preEl.isConnected) return;
           preEl.textContent = formatPreviewText(fullText) || "(empty)";
+          syncPreviewCue();
         }).catch(() => {
           if (seq === inspectorSeq && preEl.isConnected) {
             preEl.textContent = c.preview || "";
+            syncPreviewCue();
           }
         });
       }
@@ -645,6 +653,7 @@ const routeScreen = {
         nodes.push(buildRow(currentFiltered[i], state.ui.selectedId));
       }
       viewportEl.replaceChildren(...nodes);
+      syncListScrollCue?.();
     }
 
     function ensureListShell() {
@@ -662,6 +671,7 @@ const routeScreen = {
           });
         },
       }, spacerEl);
+      syncListScrollCue = bindScrollCue(listScrollEl);
       const listBox = h("div", { class: "cmds__list-box" }, listScrollEl);
       if (isDesktop) {
         inspectorEl = h("aside", { class: "cmds__inspector", "aria-label": "Selected command" });

@@ -1,4 +1,4 @@
-import { h } from "../dom.js";
+import { h, useIcon } from "../dom.js";
 import { state, tokenSet, set } from "../store.js";
 import { request, ApiError, getPort, setPort, probeHealth } from "../api.js";
 import { route } from "../router.js";
@@ -57,8 +57,9 @@ const screen = {
     let autoSubmitting = false;
 
     function statusRow(tone, label) {
-      return h("div", { class: "gate__status" },
-        h("span", { class: `gate__dot gate__dot--${tone}`, "aria-hidden": "true" }),
+      const iconId = tone === "ok" ? "status-ok" : tone === "danger" ? "status-warn" : "status-wait";
+      return h("div", { class: `gate__status gate__status--${tone}` },
+        useIcon(iconId, "sm"),
         h("span", null, label)
       );
     }
