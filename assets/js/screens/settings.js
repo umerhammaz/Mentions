@@ -20,6 +20,48 @@ const VOICE_SHORTCUT_PRESETS = [
   { id: "F9", label: "F9" },
   { id: "F10", label: "F10" },
 ];
+const VOICE_MODEL_PRESETS = [
+  { id: "gemini-4-live", label: "gemini-4-live (Recommended)" },
+  { id: "gemini-3.8-live", label: "gemini-3.8-live" },
+];
+const VOICE_PROMPT_PRESETS = [
+  { label: "Default", text: "" },
+  {
+    label: "Dev / Tech",
+    text: "Preserve camelCase, snake_case, CLI flags, API endpoints, file paths, and software names verbatim. Format code terms cleanly.",
+  },
+  {
+    label: "Clean Formal",
+    text: "Remove filler words (matlab, yani, basically, um, like) and output crisp, concise, professional punctuation.",
+  },
+];
+const VOICE_ADVANCED_DEFAULTS = {
+  voiceModel: "gemini-4-live",
+  voiceThinkingLevel: "minimal",
+  voiceTemperature: 0.1,
+  voiceCustomPrompt: "",
+  voiceOverridePrompt: false,
+  voiceSilenceRms: 140,
+  voiceTailPadMs: 180,
+};
+
+function isNewerVersion(remote, local) {
+  const parse = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/^v/i, "")
+      .split(/[-+]/)[0]
+      .split(".")
+      .map((n) => parseInt(n, 10) || 0);
+  const r = parse(remote);
+  const l = parse(local);
+  for (let i = 0; i < 3; i++) {
+    const a = r[i] || 0;
+    const b = l[i] || 0;
+    if (a !== b) return a > b;
+  }
+  return false;
+}
 const TARGET_LANGS = [
   { id: "en", label: "English (en)" },
   { id: "ur", label: "Urdu (ur)" },
@@ -101,6 +143,7 @@ const screen = {
         voiceMode: "smart",
         voiceShowFeedback: true,
         voiceApiKeySet: false,
+        ...VOICE_ADVANCED_DEFAULTS,
       };
     }
 
@@ -829,6 +872,287 @@ const screen = {
             save({ voiceShowFeedback: checked }, "voice", status);
           })
         ),
+        (() => {
+          const curModel = settings.voiceModel || VOICE_ADVANCED_DEFAULTS.voiceModel;
+          const isPresetModel = VOICE_MODEL_PRESETS.some((m) => m.id === curModel);
+          const modelInput = h("input", {
+            class: "input t-mono",
+            type: "text",
+            value: curModel,
+            placeholder: "gemini-4-live",
+            "aria-label": "Custom Gemini model ID",
+            style: { width: "210px" },
+            hidden: isPresetModel,
+            onchange: async () => {
+              const val = modelInput.value.trim();
+              if (!val) return;
+              const res = await save({ voiceModel: val }, "voice", status);
+              if (res?.voiceModel) {
+                settings.voiceModel = res.voiceModel;
+                modelInput.value = res.voiceModel;
+              }
+            },
+          });
+          const modelSelect = h("select", {
+            class: "input",
+            "aria-label": "Gemini Live model",
+            style: { width: "auto" },
+            onchange: async (e) => {
+              const val = e.target.value;
+              if (!val) {
+                modelInput.hidden = false;
+                modelInput.focus();
+                return;
+              }
+              modelInput.hidden = true;
+              modelInput.value = val;
+              settings.voiceModel = val;
+              await save({ voiceModel: val }, "voice", status);
+            },
+          },
+            ...VOICE_MODEL_PRESETS.map((m) =>
+              h("option", { value: m.id, selected: m.id === curModel }, m.label)
+            ),
+            h("option", { value: "", selected: !isPresetModel }, "Custom model ID")
+          );
+
+          const curTemp = Number.isFinite(Number(settings.voiceTemperature))
+            ? Number(settings.voiceTemperature)
+            : VOICE_ADVANCED_DEFAULTS.voiceTemperature;
+          const tempValueLabel = h("span", { class: "code-token", style: { minWidth: "36px", textAlign: "right" } }, curTemp.toFixed(2));
+          const tempRange = h("input", {
+            type: "range",
+            min: "0",
+            max: "1",
+            step: "0.05",
+            value: String(curTemp),
+            "aria-label": "Model temperature",
+            style: { width: "140px" },
+            onInput: () => {
+              tempValueLabel.textContent = Number(tempRange.value).toFixed(2);
+            },
+            onchange: async () => {
+              const val = Number(tempRange.value);
+              settings.voiceTemperature = val;
+              await save({ voiceTemperature: val }, "voice", status);
+            },
+          });
+
+          const promptCount = h("span", { class: "t-caption t-mono" }, `${(settings.voiceCustomPrompt || "").length} / 2000`);
+          const promptArea = h("textarea", {
+            class: "textarea",
+            rows: "4",
+            maxlength: "2000",
+            placeholder: "Add domain vocabulary, brand names, or style rules (e.g. ZeroCommit, Turso, Cloudflare)...",
+            "aria-label": "Custom voice instructions",
+            style: { minHeight: "104px" },
+            onInput: () => {
+              promptCount.textContent = `${promptArea.value.length} / 2000`;
+            },
+            onBlur: async () => {
+              const next = promptArea.value.trim();
+              if (next === (settings.voiceCustomPrompt || "")) return;
+              const res = await save({ voiceCustomPrompt: next }, "voice", status);
+              if (res && typeof res.voiceCustomPrompt === "string") {
+                settings.voiceCustomPrompt = res.voiceCustomPrompt;
+                promptArea.value = res.voiceCustomPrompt;
+                promptCount.textContent = `${res.voiceCustomPrompt.length} / 2000`;
+              }
+            },
+          });
+          promptArea.value = settings.voiceCustomPrompt || "";
+
+          const savePromptBtn = h("button", {
+            class: "btn btn--sm",
+            type: "button",
+            onClick: async () => {
+              const next = promptArea.value.trim();
+              const res = await save({ voiceCustomPrompt: next }, "voice", status);
+              if (res && typeof res.voiceCustomPrompt === "string") {
+                settings.voiceCustomPrompt = res.voiceCustomPrompt;
+                promptArea.value = res.voiceCustomPrompt;
+                promptCount.textContent = `${res.voiceCustomPrompt.length} / 2000`;
+              }
+            },
+          }, "Save instructions");
+
+          const overrideCheckbox = h("input", {
+            type: "checkbox",
+            checked: Boolean(settings.voiceOverridePrompt),
+            onchange: (e) => {
+              const checked = e.target.checked;
+              overrideStateLabel.textContent = checked ? "On" : "Off";
+              settings.voiceOverridePrompt = checked;
+              save({ voiceOverridePrompt: checked }, "voice", status);
+            },
+          });
+          const overrideStateLabel = h("span", { class: "t-caption" }, settings.voiceOverridePrompt ? "On" : "Off");
+
+          const rmsInput = h("input", {
+            class: "input settings__port-input",
+            type: "number",
+            min: "20",
+            max: "1500",
+            step: "10",
+            value: String(settings.voiceSilenceRms ?? VOICE_ADVANCED_DEFAULTS.voiceSilenceRms),
+            "aria-label": "Silence RMS threshold",
+            onchange: async () => {
+              const val = Math.min(1500, Math.max(20, Math.round(Number(rmsInput.value) || 140)));
+              rmsInput.value = String(val);
+              settings.voiceSilenceRms = val;
+              await save({ voiceSilenceRms: val }, "voice", status);
+            },
+          });
+
+          const tailPadInput = h("input", {
+            class: "input settings__port-input",
+            type: "number",
+            min: "0",
+            max: "600",
+            step: "20",
+            value: String(settings.voiceTailPadMs ?? VOICE_ADVANCED_DEFAULTS.voiceTailPadMs),
+            "aria-label": "End tail-pad milliseconds",
+            onchange: async () => {
+              const val = Math.min(600, Math.max(0, Math.round(Number(tailPadInput.value) || 0)));
+              tailPadInput.value = String(val);
+              settings.voiceTailPadMs = val;
+              await save({ voiceTailPadMs: val }, "voice", status);
+            },
+          });
+
+          const thinkingInputs = [];
+          const thinkingRadios = h("div", { class: "segmented", role: "radiogroup", "aria-label": "Thinking level" },
+            ...[
+              { id: "minimal", label: "Minimal" },
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ].map((opt) => {
+              const radio = h("input", {
+                type: "radio",
+                name: "voiceThinkingLevel",
+                value: opt.id,
+                checked: (settings.voiceThinkingLevel || "minimal") === opt.id,
+                onchange: () => {
+                  settings.voiceThinkingLevel = opt.id;
+                  save({ voiceThinkingLevel: opt.id }, "voice", status);
+                },
+              });
+              thinkingInputs.push(radio);
+              return h("label", null, radio, h("span", null, opt.label));
+            })
+          );
+
+          const resetBtn = h("button", {
+            class: "btn btn--sm",
+            type: "button",
+            onClick: async () => {
+              const res = await save(VOICE_ADVANCED_DEFAULTS, "voice", status);
+              if (!res) return;
+              Object.assign(settings, VOICE_ADVANCED_DEFAULTS);
+              modelSelect.value = VOICE_ADVANCED_DEFAULTS.voiceModel;
+              modelInput.value = VOICE_ADVANCED_DEFAULTS.voiceModel;
+              modelInput.hidden = true;
+              for (const r of thinkingInputs) r.checked = r.value === VOICE_ADVANCED_DEFAULTS.voiceThinkingLevel;
+              tempRange.value = String(VOICE_ADVANCED_DEFAULTS.voiceTemperature);
+              tempValueLabel.textContent = VOICE_ADVANCED_DEFAULTS.voiceTemperature.toFixed(2);
+              promptArea.value = "";
+              promptCount.textContent = "0 / 2000";
+              overrideCheckbox.checked = false;
+              overrideStateLabel.textContent = "Off";
+              rmsInput.value = String(VOICE_ADVANCED_DEFAULTS.voiceSilenceRms);
+              tailPadInput.value = String(VOICE_ADVANCED_DEFAULTS.voiceTailPadMs);
+              toast({ message: "Voice parameters reset to defaults." });
+            },
+          }, "Reset parameters to defaults");
+
+          return h("details", { style: { borderTop: "var(--border-structure)", paddingTop: "var(--space-3)" } },
+            h("summary", {
+              class: "t-label",
+              style: { cursor: "pointer", fontWeight: "600", color: "var(--on-surface)" },
+            }, "Advanced prompt & model parameters"),
+            h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", marginTop: "var(--space-4)" } },
+              h("div", { class: "settings__row" },
+                h("div", { class: "settings__row-text" },
+                  h("span", { class: "t-body" }, "Live model"),
+                  h("span", { class: "t-caption" }, "Switch Gemini Live model ID without rebuilding the app.")
+                ),
+                h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
+                  modelSelect,
+                  modelInput
+                )
+              ),
+              h("div", { class: "settings__row" },
+                h("div", { class: "settings__row-text" },
+                  h("span", { class: "t-body" }, "Thinking level"),
+                  h("span", { class: "t-caption" }, "Minimal is fastest and lowest TPM. Low sharpens complex mixed-language sentences.")
+                ),
+                thinkingRadios
+              ),
+              h("div", { class: "settings__row" },
+                h("div", { class: "settings__row-text" },
+                  h("span", { class: "t-body" }, "Temperature"),
+                  h("span", { class: "t-caption" }, "Lower values (0.00–0.20) give stricter, hallucination-free dictation.")
+                ),
+                h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } },
+                  tempRange,
+                  tempValueLabel
+                )
+              ),
+              h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-2)" } },
+                h("div", { class: "settings__row" },
+                  h("div", { class: "settings__row-text" },
+                    h("span", { class: "t-body" }, "Custom instructions & vocabulary"),
+                    h("span", { class: "t-caption" }, "Appended to the built-in translator rules so the deliver tool contract stays intact.")
+                  ),
+                  h("div", { class: "editor__group-tags" },
+                    ...VOICE_PROMPT_PRESETS.map((p) =>
+                      h("button", {
+                        type: "button",
+                        class: "tag-btn",
+                        onClick: async () => {
+                          promptArea.value = p.text;
+                          promptCount.textContent = `${p.text.length} / 2000`;
+                          settings.voiceCustomPrompt = p.text;
+                          await save({ voiceCustomPrompt: p.text }, "voice", status);
+                        },
+                      }, p.label)
+                    )
+                  )
+                ),
+                promptArea,
+                h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--space-2)" } },
+                  promptCount,
+                  savePromptBtn
+                )
+              ),
+              h("div", { class: "settings__row" },
+                h("div", { class: "settings__row-text" },
+                  h("span", { class: "t-body" }, "Replace built-in instructions"),
+                  h("span", { class: "t-caption" }, "Expert mode: send only your custom instructions as the full system prompt.")
+                ),
+                h("label", { class: "switch" },
+                  overrideCheckbox,
+                  h("span", { class: "switch__track" }),
+                  overrideStateLabel
+                )
+              ),
+              h("div", { class: "settings__row" },
+                h("div", { class: "settings__row-text" },
+                  h("span", { class: "t-body" }, "Silence threshold (RMS) & end tail-pad (ms)"),
+                  h("span", { class: "t-caption" }, "Raise RMS in noisy rooms; keep tail-pad 150–250ms so the last word is never clipped.")
+                ),
+                h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
+                  h("span", { class: "t-caption" }, "RMS"),
+                  rmsInput,
+                  h("span", { class: "t-caption" }, "Tail ms"),
+                  tailPadInput
+                )
+              ),
+              h("div", { style: { display: "flex", justifyContent: "flex-end" } }, resetBtn)
+            )
+          );
+        })(),
       ];
     });
 
@@ -952,12 +1276,13 @@ const screen = {
         await request("/api/update/check", { method: "POST" });
         const res = await fetch("https://api.github.com/repos/umerhammaz/Mentions/releases/latest", {
           headers: { Accept: "application/vnd.github.v3+json" },
+          cache: "no-store",
         });
         if (!res.ok) throw new Error();
         const data = await res.json();
         const latestTag = (data.tag_name || "").replace(/^v/, "");
         const current = (state.health?.daemonVersion || "").replace(/^v/, "");
-        if (latestTag && current && latestTag !== current) {
+        if (latestTag && current && isNewerVersion(latestTag, current)) {
           versionStatusSlot.replaceChildren(
             h("span", { style: { color: "var(--warning)", fontWeight: "600" } }, `v${latestTag} available (current: v${current})`),
             h("button", {

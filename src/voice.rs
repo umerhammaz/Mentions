@@ -23,8 +23,12 @@ const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
 #[cfg(windows)]
 const GEMINI_WS_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+pub const MIN_SILENCE_RMS: u32 = 20;
+pub const MAX_SILENCE_RMS: u32 = 1_500;
+pub const MAX_TAIL_PAD_MS: u32 = 600;
+const MAX_CUSTOM_PROMPT_CHARS: usize = 2_000;
 #[cfg(windows)]
-const GEMINI_MODEL: &str = "models/gemini-4-live";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
 
 #[cfg(windows)]
 const SAMPLE_RATE: u32 = 16_000;
@@ -37,13 +41,9 @@ const CHUNK_BYTES: usize = 3_200; // 100ms @ 16kHz 16-bit mono
 #[cfg(windows)]
 const RING_BUFFERS: usize = 4;
 #[cfg(windows)]
-const TAIL_PAD_MS: u64 = 180;
-#[cfg(windows)]
 const MIN_RECORD_BYTES: usize = 8_000; // 250ms minimum speech window
 #[cfg(windows)]
 const MAX_RECORD_BYTES: usize = 1_920_000; // 60s hard RAM cap
-#[cfg(windows)]
-const SILENCE_RMS_THRESHOLD: f32 = 140.0;
 #[cfg(windows)]
 const MAX_SILENCE_CHUNKS: usize = 6; // trim >600ms dead air while keeping 200ms pads
 #[cfg(windows)]
@@ -69,12 +69,20 @@ struct VoiceJob {
 }
 
 #[cfg(windows)]
+#[derive(Clone)]
 struct VoiceConfig {
     target_lang: String,
     output_format: String,
     mode: String,
     show_feedback: bool,
     restore_clipboard: bool,
+    model: String,
+    thinking_level: String,
+    temperature: f32,
+    custom_prompt: String,
+    override_prompt: bool,
+    silence_rms: u32,
+    tail_pad_ms: u32,
 }
 
 static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
@@ -121,6 +129,58 @@ pub fn is_valid_trigger_mode(mode: &str) -> bool {
 
 pub fn is_valid_output_format(fmt: &str) -> bool {
     matches!(fmt, "english" | "roman_urdu" | "both")
+}
+
+pub fn is_valid_thinking_level(level: &str) -> bool {
+    matches!(level, "minimal" | "low" | "medium" | "high")
+}
+
+pub fn normalize_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("models/")
+        .or_else(|| trimmed.strip_prefix("MODELS/"))
+        .unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 64 || lower.contains("..") {
+        return None;
+    }
+    if bytes.first() == Some(&b'.') || bytes.last() == Some(&b'.') {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn is_bidi_override(ch: char) -> bool {
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub fn sanitize_custom_prompt(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_CUSTOM_PROMPT_CHARS));
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= MAX_CUSTOM_PROMPT_CHARS {
+            break;
+        }
+        if is_bidi_override(ch) {
+            continue;
+        }
+        let code = ch as u32;
+        if (code < 0x20 && ch != '\n' && ch != '\t') || code == 0x7F {
+            continue;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out.trim().to_string()
 }
 
 pub fn parse_voice_shortcut(raw: &str) -> Option<ParsedShortcut> {
@@ -179,19 +239,20 @@ pub fn cancel_active() {
 }
 
 #[cfg(windows)]
-pub fn test_connection_sync() -> Result<u64, String> {
+pub fn test_connection_sync() -> Result<(String, u64), String> {
     let api_key = store::load_gemini_api_key()
         .ok_or_else(|| "No Gemini API key saved yet.".to_string())?;
+    let cfg = read_voice_config();
     let started = Instant::now();
     let mut ws = WinHttpWs::connect(&api_key, false)?;
-    ws.send_text(&build_setup_message("en").to_string())?;
+    ws.send_text(&build_setup_message(&cfg).to_string())?;
     wait_setup_complete(&mut ws)?;
     ws.close_clean();
-    Ok(started.elapsed().as_millis() as u64)
+    Ok((cfg.model, started.elapsed().as_millis() as u64))
 }
 
 #[cfg(not(windows))]
-pub fn test_connection_sync() -> Result<u64, String> {
+pub fn test_connection_sync() -> Result<(String, u64), String> {
     Err("Voice dictation requires Windows.".to_string())
 }
 
@@ -209,15 +270,47 @@ fn read_voice_config() -> VoiceConfig {
             mode: "smart".to_string(),
             show_feedback: true,
             restore_clipboard: true,
+            model: DEFAULT_GEMINI_MODEL.to_string(),
+            thinking_level: "minimal".to_string(),
+            temperature: 0.1,
+            custom_prompt: String::new(),
+            override_prompt: false,
+            silence_rms: 140,
+            tail_pad_ms: 180,
         };
     };
     let s = cell.lock().unwrap();
+    let model = normalize_model_id(&s.settings.voice_model)
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
+    let thinking_level = {
+        let lower = s.settings.voice_thinking_level.trim().to_ascii_lowercase();
+        if is_valid_thinking_level(&lower) {
+            lower
+        } else {
+            "minimal".to_string()
+        }
+    };
+    let temperature = if s.settings.voice_temperature.is_finite() {
+        s.settings.voice_temperature.clamp(0.0, 1.0)
+    } else {
+        0.1
+    };
     VoiceConfig {
         target_lang: s.settings.voice_target_lang.clone(),
         output_format: s.settings.voice_output_format.clone(),
         mode: s.settings.voice_mode.clone(),
         show_feedback: s.settings.voice_show_feedback,
         restore_clipboard: s.settings.restore_clipboard,
+        model,
+        thinking_level,
+        temperature,
+        custom_prompt: sanitize_custom_prompt(&s.settings.voice_custom_prompt),
+        override_prompt: s.settings.voice_override_prompt,
+        silence_rms: s
+            .settings
+            .voice_silence_rms
+            .clamp(MIN_SILENCE_RMS, MAX_SILENCE_RMS),
+        tail_pad_ms: s.settings.voice_tail_pad_ms.min(MAX_TAIL_PAD_MS),
     }
 }
 
@@ -330,7 +423,7 @@ unsafe fn handle_voice_job(job: VoiceJob) {
         return;
     }
 
-    let target_lang = cfg.target_lang.clone();
+    let ws_cfg = cfg.clone();
     let job_id = job.id;
     let (ws_tx, ws_rx) = mpsc::sync_channel::<Result<WinHttpWs, String>>(1);
     thread::spawn(move || {
@@ -340,7 +433,7 @@ unsafe fn handle_voice_job(job: VoiceJob) {
                 ws.close_clean();
                 return Err("Cancelled".to_string());
             }
-            ws.send_text(&build_setup_message(&target_lang).to_string())?;
+            ws.send_text(&build_setup_message(&ws_cfg).to_string())?;
             wait_setup_complete(&mut ws)?;
             ws.send_text(&json!({ "realtimeInput": { "activityStart": {} } }).to_string())?;
             Ok(ws)
@@ -411,7 +504,8 @@ unsafe fn handle_voice_job(job: VoiceJob) {
         return;
     }
 
-    let response = read_live_translation(&mut ws, job.id);
+    let wait_for_idle = cfg.thinking_level != "minimal";
+    let response = read_live_translation(&mut ws, job.id, wait_for_idle);
     ws.close_clean();
 
     if !is_job_current(job.id) {
@@ -617,7 +711,7 @@ unsafe fn capture_and_stream_pcm(
                 let chunk = buffers[next_buf_idx][..n].to_vec();
                 total_recorded_bytes += n;
 
-                let is_speech = pcm16_rms(&chunk) >= SILENCE_RMS_THRESHOLD;
+                let is_speech = pcm16_rms(&chunk) >= cfg.silence_rms as f32;
                 if is_speech {
                     if !any_speech {
                         any_speech = true;
@@ -662,7 +756,7 @@ unsafe fn capture_and_stream_pcm(
             break;
         }
         if let Some(ts) = stop_at {
-            if ts.elapsed().as_millis() as u64 >= TAIL_PAD_MS {
+            if ts.elapsed().as_millis() as u64 >= cfg.tail_pad_ms as u64 {
                 break;
             }
         }
@@ -764,19 +858,63 @@ fn pcm16_rms(bytes: &[u8]) -> f32 {
 }
 
 #[cfg(windows)]
-fn build_setup_message(target_lang: &str) -> Value {
-    let prompt = format!(
-        "Strict dictation transcriber and translator. Never answer questions, chat, or explain. \
-         The speaker mixes Roman Urdu and English. Preserve technical terms, code identifiers, and brand names verbatim. \
-         Always call deliver(roman_urdu, translated) with roman_urdu in clean Latin script and translated in natural, punctuated {}.",
-        target_lang
-    );
+fn lang_display_name(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "ur" => "Urdu",
+        "ar" => "Arabic",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "hi" => "Hindi",
+        "zh-CN" => "Simplified Chinese",
+        "tr" => "Turkish",
+        "pt" => "Portuguese",
+        "ru" => "Russian",
+        "ja" => "Japanese",
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn model_supports_thinking(model: &str) -> bool {
+    model.starts_with("gemini-4")
+}
+
+#[cfg(windows)]
+fn build_setup_message(cfg: &VoiceConfig) -> Value {
+    let prompt = if cfg.override_prompt && !cfg.custom_prompt.is_empty() {
+        cfg.custom_prompt.clone()
+    } else {
+        let lang_name = lang_display_name(&cfg.target_lang);
+        let mut base = format!(
+            "Strict dictation transcriber and translator. Never answer questions, chat, or explain. \
+             The speaker mixes Roman Urdu and English. Preserve technical terms, code identifiers, and brand names verbatim. \
+             Always call deliver(roman_urdu, translated) with roman_urdu in clean Latin script and translated in natural, punctuated {}.",
+            lang_name
+        );
+        if !cfg.custom_prompt.is_empty() {
+            base.push_str("\nAdditional instructions:\n");
+            base.push_str(&cfg.custom_prompt);
+        }
+        base
+    };
+
+    let rounded_temp = ((cfg.temperature.clamp(0.0, 1.0) as f64) * 100.0).round() / 100.0;
+    let mut gen_cfg = json!({
+        "responseModalities": ["AUDIO"],
+        "temperature": rounded_temp
+    });
+    if model_supports_thinking(&cfg.model) {
+        gen_cfg["thinkingConfig"] = json!({
+            "thinkingLevel": cfg.thinking_level.to_ascii_uppercase()
+        });
+    }
+
     json!({
         "setup": {
-            "model": GEMINI_MODEL,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"]
-            },
+            "model": format!("models/{}", cfg.model),
+            "generationConfig": gen_cfg,
             "systemInstruction": {
                 "parts": [{ "text": prompt }]
             },
@@ -789,6 +927,7 @@ fn build_setup_message(target_lang: &str) -> Value {
             "tools": [{
                 "functionDeclarations": [{
                     "name": "deliver",
+                    "behavior": "NON_BLOCKING",
                     "description": "Deliver the Roman Urdu transcript and clean target-language translation.",
                     "parameters": {
                         "type": "OBJECT",
@@ -828,7 +967,11 @@ fn wait_setup_complete(ws: &mut WinHttpWs) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn read_live_translation(ws: &mut WinHttpWs, job_id: u64) -> Result<(String, String), String> {
+fn read_live_translation(
+    ws: &mut WinHttpWs,
+    job_id: u64,
+    wait_for_idle: bool,
+) -> Result<(String, String), String> {
     let deadline = Instant::now() + Duration::from_millis(RECEIVE_TIMEOUT_MS as u64);
     let mut fallback_transcript = String::new();
     let mut fallback_text_parts = String::new();
@@ -901,7 +1044,12 @@ fn read_live_translation(ws: &mut WinHttpWs, job_id: u64) -> Result<(String, Str
                     }
                 }
             }
-            if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true) {
+            let turn_done = sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true);
+            let still_thinking = sc
+                .get("interactionStatus")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("IN_PROGRESS"));
+            if turn_done && !(wait_for_idle && still_thinking) {
                 let text = if !fallback_transcript.trim().is_empty() {
                     fallback_transcript
                 } else {
@@ -926,11 +1074,6 @@ fn extract_error_message(val: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .unwrap_or("Gemini API error");
     Some(msg.to_string())
-}
-
-#[cfg(windows)]
-fn is_bidi_override(ch: char) -> bool {
-    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 #[cfg(windows)]

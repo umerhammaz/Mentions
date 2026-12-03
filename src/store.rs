@@ -143,6 +143,20 @@ pub struct Settings {
     pub voice_mode: String,
     #[serde(rename = "voiceShowFeedback", default = "default_voice_show_feedback")]
     pub voice_show_feedback: bool,
+    #[serde(rename = "voiceModel", default = "default_voice_model")]
+    pub voice_model: String,
+    #[serde(rename = "voiceThinkingLevel", default = "default_voice_thinking_level")]
+    pub voice_thinking_level: String,
+    #[serde(rename = "voiceTemperature", default = "default_voice_temperature")]
+    pub voice_temperature: f32,
+    #[serde(rename = "voiceCustomPrompt", default = "default_voice_custom_prompt")]
+    pub voice_custom_prompt: String,
+    #[serde(rename = "voiceOverridePrompt", default = "default_voice_override_prompt")]
+    pub voice_override_prompt: bool,
+    #[serde(rename = "voiceSilenceRms", default = "default_voice_silence_rms")]
+    pub voice_silence_rms: u32,
+    #[serde(rename = "voiceTailPadMs", default = "default_voice_tail_pad_ms")]
+    pub voice_tail_pad_ms: u32,
 }
 
 fn default_suggest_popup() -> bool {
@@ -205,6 +219,34 @@ fn default_voice_show_feedback() -> bool {
     true
 }
 
+fn default_voice_model() -> String {
+    "gemini-4-live".to_string()
+}
+
+fn default_voice_thinking_level() -> String {
+    "minimal".to_string()
+}
+
+fn default_voice_temperature() -> f32 {
+    0.1
+}
+
+fn default_voice_custom_prompt() -> String {
+    String::new()
+}
+
+fn default_voice_override_prompt() -> bool {
+    false
+}
+
+fn default_voice_silence_rms() -> u32 {
+    140
+}
+
+fn default_voice_tail_pad_ms() -> u32 {
+    180
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -230,6 +272,13 @@ impl Default for Settings {
             voice_target_lang: default_voice_target_lang(),
             voice_mode: default_voice_mode(),
             voice_show_feedback: default_voice_show_feedback(),
+            voice_model: default_voice_model(),
+            voice_thinking_level: default_voice_thinking_level(),
+            voice_temperature: default_voice_temperature(),
+            voice_custom_prompt: default_voice_custom_prompt(),
+            voice_override_prompt: default_voice_override_prompt(),
+            voice_silence_rms: default_voice_silence_rms(),
+            voice_tail_pad_ms: default_voice_tail_pad_ms(),
         }
     }
 }

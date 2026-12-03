@@ -677,6 +677,61 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         if let Some(vsf) = body.get("voiceShowFeedback").and_then(|v| v.as_bool()) {
             s.settings.voice_show_feedback = vsf;
         }
+        if let Some(vm) = body.get("voiceModel").and_then(|v| v.as_str()) {
+            match crate::voice::normalize_model_id(vm) {
+                Some(norm) => s.settings.voice_model = norm,
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "voiceModel",
+                            "message": "Invalid model ID (use letters, digits, '.', '-', '_')."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(tl) = body.get("voiceThinkingLevel").and_then(|v| v.as_str()) {
+            let lower = tl.trim().to_ascii_lowercase();
+            if crate::voice::is_valid_thinking_level(&lower) {
+                s.settings.voice_thinking_level = lower;
+            } else {
+                let _ = send_json(
+                    req,
+                    422,
+                    &origin,
+                    Some(json!({
+                        "code": "E_VALIDATION",
+                        "field": "voiceThinkingLevel",
+                        "message": "Thinking level must be minimal, low, medium, or high."
+                    })),
+                );
+                return;
+            }
+        }
+        if let Some(temp) = body.get("voiceTemperature").and_then(|v| v.as_f64()) {
+            if temp.is_finite() {
+                let clamped = temp.clamp(0.0, 1.0);
+                s.settings.voice_temperature = ((clamped * 100.0).round() / 100.0) as f32;
+            }
+        }
+        if let Some(cp) = body.get("voiceCustomPrompt").and_then(|v| v.as_str()) {
+            s.settings.voice_custom_prompt = crate::voice::sanitize_custom_prompt(cp);
+        }
+        if let Some(op) = body.get("voiceOverridePrompt").and_then(|v| v.as_bool()) {
+            s.settings.voice_override_prompt = op;
+        }
+        if let Some(rms) = body.get("voiceSilenceRms").and_then(|v| v.as_u64()) {
+            s.settings.voice_silence_rms = (rms as u32)
+                .clamp(crate::voice::MIN_SILENCE_RMS, crate::voice::MAX_SILENCE_RMS);
+        }
+        if let Some(pad) = body.get("voiceTailPadMs").and_then(|v| v.as_u64()) {
+            s.settings.voice_tail_pad_ms = (pad as u32).min(crate::voice::MAX_TAIL_PAD_MS);
+        }
 
         s.save_settings();
         crate::hook::refresh_hook_snapshot(&s);
@@ -843,14 +898,14 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
 
     if path == "/api/voice/test" && *req.method() == Method::Post {
         match crate::voice::test_connection_sync() {
-            Ok(ms) => {
+            Ok((model, ms)) => {
                 let _ = send_json(
                     req,
                     200,
                     &origin,
                     Some(json!({
                         "ok": true,
-                        "model": "gemini-4-live",
+                        "model": model,
                         "latencyMs": ms,
                     })),
                 );
