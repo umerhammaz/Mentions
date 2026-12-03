@@ -1,0 +1,77 @@
+{
+  "v": 2,
+  "id": "zc_mx6xc9y2_kla1",
+  "sid": "s_mx6wihlg_nass",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796264224238,
+  "sha": "09eadf0fbbeea9fe63ce457e2cafc33ef31a9482",
+  "branch": "main",
+  "delivery": "direct",
+  "msgSubj": "feat(sync): Synchronized 5 file(s) across 1 prompt turn(s)",
+  "msgHash": "5dcea03305ee04ed",
+  "files": [
+    [
+      "Cargo.toml",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/store.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/server.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/voice.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/settings.js",
+      "m",
+      "ai",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 5,
+    "add": 0,
+    "mod": 5,
+    "del": 0,
+    "src": {
+      "ai": 5
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 3,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 5766,
+  "hash": "373850efe7e10b67"
+}
