@@ -596,7 +596,10 @@ unsafe fn capture_and_stream_pcm(
         }
 
         let hdr = &mut headers[next_buf_idx];
-        let ready = (std::ptr::read_volatile(&hdr.dwFlags) & WHDR_DONE) != 0;
+        let hdr_ptr: *const WAVEHDR = &**hdr;
+        let ready =
+            (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0;
+        std::sync::atomic::fence(Ordering::Acquire);
         if ready {
             let n = (hdr.dwBytesRecorded as usize).min(CHUNK_BYTES);
             if n > 0 {
