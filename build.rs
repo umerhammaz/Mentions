@@ -1,4 +1,8 @@
+const MAX_RECOMMENDED_WAV_BYTES: usize = 2 * 1024 * 1024;
+
 fn main() {
+    validate_sound_asset();
+
     #[cfg(target_os = "windows")]
     {
         if let Ok(dir) = std::env::current_dir() {
@@ -62,4 +66,59 @@ fn write_ico_from_png(
     ico.extend_from_slice(&offset);
     ico.extend_from_slice(&png);
     std::fs::write(ico_path, ico)
+}
+
+fn validate_sound_asset() {
+    let Ok(dir) = std::env::current_dir() else {
+        return;
+    };
+    let wav_path = dir.join("assets").join("sounds").join("metal.wav");
+    println!("cargo:rerun-if-changed=assets/sounds/metal.wav");
+    let bytes = std::fs::read(&wav_path)
+        .unwrap_or_else(|e| panic!("missing sound asset {}: {}", wav_path.display(), e));
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        panic!(
+            "invalid WAV header in {} (expected RIFF/WAVE)",
+            wav_path.display()
+        );
+    }
+    if bytes.len() > MAX_RECOMMENDED_WAV_BYTES {
+        println!(
+            "cargo:warning=sound asset {} is {} bytes (embedded in exe)",
+            wav_path.display(),
+            bytes.len()
+        );
+    }
+    if let Some(fmt_tag) = read_wav_format_tag(&bytes) {
+        if fmt_tag != 1 {
+            println!(
+                "cargo:warning=sound asset {} uses WAV format tag {} (PCM=1 is safest for PlaySoundW)",
+                wav_path.display(),
+                fmt_tag
+            );
+        }
+    }
+}
+
+fn read_wav_format_tag(bytes: &[u8]) -> Option<u16> {
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        if id == b"fmt " && data_start + 2 <= bytes.len() {
+            return Some(u16::from_le_bytes([
+                bytes[data_start],
+                bytes[data_start + 1],
+            ]));
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        pos = data_start.checked_add(padded)?;
+    }
+    None
 }

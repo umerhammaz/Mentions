@@ -4,6 +4,7 @@ mod hook;
 mod injector;
 mod paste_file;
 mod server;
+mod sound;
 mod store;
 mod suggest;
 mod translate;
@@ -75,6 +76,7 @@ fn main() {
     suggest::start_suggest_engine();
     translate::start_translate_engine(Arc::clone(&state));
     voice::start_voice_engine(Arc::clone(&state));
+    sound::start_sound_engine();
     hook::start_hook_engine(Arc::clone(&state));
     server::start_http_server(Arc::clone(&state), ws_hub.clone());
     updater::start_updater_loop(Arc::clone(&state), ws_hub.clone());

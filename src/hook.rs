@@ -1,5 +1,6 @@
 use crate::injector::{self, SELF_STAMP};
 use crate::paste_file;
+use crate::sound;
 use crate::store::{compact_preview, AppState};
 use crate::suggest::{self, SuggestItem, SuggestRequest};
 use crate::translate::{self, ParsedShortcut};
@@ -206,6 +207,9 @@ fn run_windows_ear_loop() {
         last_hwnd: isize,
         swallowed_vk: Option<u32>,
         swallowed_mouse_vk: Option<u32>,
+        translate_sound_vk: Option<u32>,
+        translate_sound_mouse_vk: Option<u32>,
+        ctrl_c_held: bool,
         prev_was_word_char: bool,
         word_id: u64,
         last_click: Option<(isize, i32, i32)>,
@@ -221,6 +225,9 @@ fn run_windows_ear_loop() {
             last_hwnd: 0,
             swallowed_vk: None,
             swallowed_mouse_vk: None,
+            translate_sound_vk: None,
+            translate_sound_mouse_vk: None,
+            ctrl_c_held: false,
             prev_was_word_char: false,
             word_id: 0,
             last_click: None,
@@ -291,11 +298,11 @@ fn run_windows_ear_loop() {
         gen_if_known: Option<u64>,
         is_mouse: bool,
     ) -> bool {
-        if snap.paused || RECORDING_SHORTCUT.load(Ordering::Acquire) {
+        if RECORDING_SHORTCUT.load(Ordering::Acquire) {
             return false;
         }
         let (ctrl, alt, shift, win) = read_modifier_state();
-        if snap.voice_enabled {
+        if !snap.paused && snap.voice_enabled {
             if let Some(
                 shortcut @ ParsedShortcut::Chord {
                     ctrl: c,
@@ -333,16 +340,26 @@ fn run_windows_ear_loop() {
                 }
             }
         }
-        if snap.translate_enabled {
-            if let Some(ParsedShortcut::Chord {
-                ctrl: c,
-                alt: a,
-                shift: s,
-                win: w,
-                vk: target_vk,
-            }) = snap.translate_shortcut
-            {
-                if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+        if let Some(ParsedShortcut::Chord {
+            ctrl: c,
+            alt: a,
+            shift: s,
+            win: w,
+            vk: target_vk,
+        }) = snap.translate_shortcut
+        {
+            if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                let held_slot = if is_mouse {
+                    &mut t.translate_sound_mouse_vk
+                } else {
+                    &mut t.translate_sound_vk
+                };
+                let is_repeat = *held_slot == Some(vk);
+                *held_slot = Some(vk);
+                if !is_repeat {
+                    sound::play_translate_sound();
+                }
+                if !snap.paused && snap.translate_enabled {
                     let gen = gen_if_known
                         .unwrap_or_else(|| INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1);
                     reset_word(t);
@@ -358,9 +375,10 @@ fn run_windows_ear_loop() {
                     translate::trigger_translate_selection(cur_hwnd, t.last_click, gen, false);
                     return true;
                 }
+                return false;
             }
         }
-        if snap.paste_file_enabled {
+        if !snap.paused && snap.paste_file_enabled {
             if let Some(ParsedShortcut::Chord {
                 ctrl: c,
                 alt: a,
@@ -418,6 +436,12 @@ fn run_windows_ear_loop() {
         if is_up {
             let (swallow, should_stop_voice) = TRACK.with(|cell| {
                 let mut t = cell.borrow_mut();
+                if t.translate_sound_vk == Some(vk) {
+                    t.translate_sound_vk = None;
+                }
+                if vk == 0x43 || matches!(vk, 0x11 | 0xA2 | 0xA3) {
+                    t.ctrl_c_held = false;
+                }
                 let stop_voice = check_voice_release(&mut t, vk);
                 let sw = if t.swallowed_vk == Some(vk) {
                     t.swallowed_vk = None;
@@ -508,6 +532,9 @@ fn run_windows_ear_loop() {
                 t.prev_was_word_char = false;
                 t.last_click = None;
                 t.last_ctrl_c = None;
+                t.ctrl_c_held = false;
+                t.translate_sound_vk = None;
+                t.translate_sound_mouse_vk = None;
             }
 
             let snap = HOOK_SNAPSHOT
@@ -523,27 +550,37 @@ fn run_windows_ear_loop() {
                 return true;
             }
 
-            if !snap.paused
-                && snap.translate_enabled
-                && !RECORDING_SHORTCUT.load(Ordering::Acquire)
+            if !RECORDING_SHORTCUT.load(Ordering::Acquire)
                 && matches!(snap.translate_shortcut, Some(ParsedShortcut::DoubleCtrlC))
             {
                 let (ctrl, alt, shift, win) = read_modifier_state();
                 if vk == 0x43 && ctrl && !alt && !shift && !win {
-                    let now = std::time::Instant::now();
-                    let is_second = t.last_ctrl_c.is_some_and(|(h, ts)| {
-                        h == cur_hwnd
-                            && now.duration_since(ts).as_millis() <= DOUBLE_COPY_WINDOW_MS
-                    });
-                    if is_second {
-                        t.last_ctrl_c = None;
-                        reset_word(&mut t);
-                        t.prev_was_word_char = false;
-                        t.swallowed_vk = Some(vk);
-                        translate::trigger_translate_selection(cur_hwnd, t.last_click, gen, true);
-                        return true;
+                    if !t.ctrl_c_held {
+                        t.ctrl_c_held = true;
+                        let now = std::time::Instant::now();
+                        let is_second = t.last_ctrl_c.is_some_and(|(h, ts)| {
+                            h == cur_hwnd
+                                && now.duration_since(ts).as_millis() <= DOUBLE_COPY_WINDOW_MS
+                        });
+                        if is_second {
+                            t.last_ctrl_c = None;
+                            sound::play_translate_sound();
+                            if !snap.paused && snap.translate_enabled {
+                                reset_word(&mut t);
+                                t.prev_was_word_char = false;
+                                t.swallowed_vk = Some(vk);
+                                translate::trigger_translate_selection(
+                                    cur_hwnd,
+                                    t.last_click,
+                                    gen,
+                                    true,
+                                );
+                                return true;
+                            }
+                        } else {
+                            t.last_ctrl_c = Some((cur_hwnd, now));
+                        }
                     }
-                    t.last_ctrl_c = Some((cur_hwnd, now));
                 } else {
                     t.last_ctrl_c = None;
                 }
@@ -708,6 +745,9 @@ fn run_windows_ear_loop() {
                 if !is_down {
                     let (swallow, should_stop_voice) = TRACK.with(|cell| {
                         let mut t = cell.borrow_mut();
+                        if t.translate_sound_mouse_vk == Some(mouse_vk) {
+                            t.translate_sound_mouse_vk = None;
+                        }
                         let stop_voice = check_voice_release(&mut t, mouse_vk);
                         let sw = if t.swallowed_mouse_vk == Some(mouse_vk) {
                             t.swallowed_mouse_vk = None;
