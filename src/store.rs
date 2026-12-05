@@ -173,6 +173,8 @@ pub struct Settings {
     pub voice_silence_rms: u32,
     #[serde(rename = "voiceTailPadMs", default = "default_voice_tail_pad_ms")]
     pub voice_tail_pad_ms: u32,
+    #[serde(rename = "voicePauseMedia", default = "default_voice_pause_media")]
+    pub voice_pause_media: bool,
     #[serde(rename = "pasteFileEnabled", default = "default_paste_file_enabled")]
     pub paste_file_enabled: bool,
     #[serde(rename = "pasteFileShortcut", default = "default_paste_file_shortcut")]
@@ -271,6 +273,10 @@ fn default_voice_tail_pad_ms() -> u32 {
     180
 }
 
+fn default_voice_pause_media() -> bool {
+    true
+}
+
 fn default_paste_file_enabled() -> bool {
     true
 }
@@ -319,6 +325,7 @@ impl Default for Settings {
             voice_override_prompt: default_voice_override_prompt(),
             voice_silence_rms: default_voice_silence_rms(),
             voice_tail_pad_ms: default_voice_tail_pad_ms(),
+            voice_pause_media: default_voice_pause_media(),
             paste_file_enabled: default_paste_file_enabled(),
             paste_file_shortcut: default_paste_file_shortcut(),
             paste_file_fallback: default_paste_file_fallback(),

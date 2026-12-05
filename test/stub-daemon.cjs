@@ -24,6 +24,7 @@ let state = {
   pasteFileShortcut: "Alt+Shift+V",
   pasteFileFallback: "atpath",
   pasteFileRetentionHours: 24,
+  voicePauseMedia: true,
 };
 
 let commands = [

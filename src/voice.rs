@@ -43,9 +43,27 @@ const RING_BUFFERS: usize = 4;
 #[cfg(windows)]
 const MIN_RECORD_BYTES: usize = 8_000; // 250ms minimum speech window
 #[cfg(windows)]
-const MAX_RECORD_BYTES: usize = 1_920_000; // 60s hard RAM cap
+const SOFT_SPLIT_SPEECH_BYTES: usize = 1_440_000; // 45s active speech -> split on 600ms pause
+#[cfg(windows)]
+const BREATH_SPLIT_SPEECH_BYTES: usize = 2_080_000; // 65s active speech -> split on 300ms breath
+#[cfg(windows)]
+const HARD_SPLIT_SPEECH_BYTES: usize = 2_400_000; // 75s active speech -> forced segment split
 #[cfg(windows)]
 const MAX_SILENCE_CHUNKS: usize = 6; // trim >600ms dead air while keeping 200ms pads
+#[cfg(windows)]
+const BREATH_SILENCE_CHUNKS: usize = 3;
+#[cfg(windows)]
+const DEAD_SILENCE_STOP_CHUNKS: usize = 450; // 45s dead silence -> forgotten-mic auto-stop
+#[cfg(windows)]
+const MAX_SESSION_SECS: u64 = 600; // 10 min hard session cap
+#[cfg(windows)]
+const MAX_SEGMENTS: usize = 15;
+#[cfg(windows)]
+const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(windows)]
+const MEDIA_PAUSE_TIMEOUT_MS: u64 = 350;
+#[cfg(windows)]
+const MEDIA_FADE_SETTLE_MS: u64 = 60;
 #[cfg(windows)]
 const CONNECT_TIMEOUT_MS: i32 = 4_000;
 #[cfg(windows)]
@@ -83,6 +101,13 @@ struct VoiceConfig {
     override_prompt: bool,
     silence_rms: u32,
     tail_pad_ms: u32,
+    pause_media: bool,
+}
+
+#[cfg(windows)]
+enum MediaCmd {
+    Pause(mpsc::SyncSender<bool>),
+    Resume,
 }
 
 static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
@@ -90,7 +115,9 @@ static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
 static WORKER: OnceLock<Arc<(Mutex<Option<VoiceJob>>, Condvar)>> = OnceLock::new();
 static COOLDOWN_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 #[cfg(windows)]
-static ACTIVE_WS: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
+static ACTIVE_WS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+#[cfg(windows)]
+static MEDIA_TX: OnceLock<mpsc::Sender<MediaCmd>> = OnceLock::new();
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static FINISH_INPUT_GEN: AtomicU64 = AtomicU64::new(0);
@@ -103,7 +130,7 @@ pub fn start_voice_engine(state: Arc<Mutex<AppState>>) {
     let _ = COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None));
     #[cfg(windows)]
     {
-        let _ = ACTIVE_WS.get_or_init(|| Mutex::new(None));
+        let _ = ACTIVE_WS.get_or_init(|| Mutex::new(Vec::new()));
         let _ = WORKER.get_or_init(|| {
             let pair = Arc::new((Mutex::new(None), Condvar::new()));
             let worker_pair = Arc::clone(&pair);
@@ -277,6 +304,7 @@ fn read_voice_config() -> VoiceConfig {
             override_prompt: false,
             silence_rms: 140,
             tail_pad_ms: 180,
+            pause_media: true,
         };
     };
     let s = cell.lock().unwrap();
@@ -311,6 +339,7 @@ fn read_voice_config() -> VoiceConfig {
             .voice_silence_rms
             .clamp(MIN_SILENCE_RMS, MAX_SILENCE_RMS),
         tail_pad_ms: s.settings.voice_tail_pad_ms.min(MAX_TAIL_PAD_MS),
+        pause_media: s.settings.voice_pause_media,
     }
 }
 
@@ -339,10 +368,142 @@ fn abort_active_ws() {
     let Some(cell) = ACTIVE_WS.get() else {
         return;
     };
-    let handle = cell.lock().ok().and_then(|mut g| g.take());
-    if let Some(raw) = handle {
+    let handles: Vec<isize> = cell
+        .lock()
+        .ok()
+        .map(|mut g| g.drain(..).collect())
+        .unwrap_or_default();
+    for raw in handles {
         unsafe {
             WinHttpCloseHandle(raw as *mut core::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn media_channel() -> &'static mpsc::Sender<MediaCmd> {
+    MEDIA_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<MediaCmd>();
+        thread::spawn(move || run_media_worker(rx));
+        tx
+    })
+}
+
+#[cfg(windows)]
+fn run_media_worker(rx: mpsc::Receiver<MediaCmd>) {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+    unsafe {
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+    }
+
+    let mut paused: Vec<GlobalSystemMediaTransportControlsSession> = Vec::new();
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            MediaCmd::Pause(reply) => {
+                if !paused.is_empty() {
+                    let _ = reply.send(false);
+                    continue;
+                }
+                let mut paused_any = false;
+                if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+                    if let Ok(manager) = op.get() {
+                        if let Ok(sessions) = manager.GetSessions() {
+                            let count = sessions.Size().unwrap_or(0);
+                            for i in 0..count {
+                                let Ok(session) = sessions.GetAt(i) else {
+                                    continue;
+                                };
+                                let Ok(info) = session.GetPlaybackInfo() else {
+                                    continue;
+                                };
+                                let is_playing = info.PlaybackStatus().ok()
+                                    == Some(
+                                        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                                    );
+                                let can_pause = info
+                                    .Controls()
+                                    .and_then(|c| c.IsPauseEnabled())
+                                    .unwrap_or(false);
+                                if is_playing
+                                    && can_pause
+                                    && session
+                                        .TryPauseAsync()
+                                        .and_then(|p| p.get())
+                                        .unwrap_or(false)
+                                {
+                                    paused.push(session);
+                                    paused_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = reply.send(paused_any);
+            }
+            MediaCmd::Resume => {
+                for session in paused.drain(..) {
+                    let still_paused = session
+                        .GetPlaybackInfo()
+                        .and_then(|info| info.PlaybackStatus())
+                        .ok()
+                        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused);
+                    if still_paused {
+                        let _ = session.TryPlayAsync().and_then(|p| p.get());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn has_queued_voice_job() -> bool {
+    WORKER
+        .get()
+        .and_then(|pair| pair.0.lock().ok().map(|slot| slot.is_some()))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+struct MediaResumeGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl MediaResumeGuard {
+    fn acquire(enabled: bool) -> Self {
+        if !enabled {
+            if let Some(tx) = MEDIA_TX.get() {
+                let _ = tx.send(MediaCmd::Resume);
+            }
+            return Self { active: false };
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = media_channel().send(MediaCmd::Pause(tx));
+        if matches!(
+            rx.recv_timeout(Duration::from_millis(MEDIA_PAUSE_TIMEOUT_MS)),
+            Ok(true)
+        ) {
+            thread::sleep(Duration::from_millis(MEDIA_FADE_SETTLE_MS));
+        }
+        Self { active: true }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MediaResumeGuard {
+    fn drop(&mut self) {
+        // Hand off paused sessions cleanly when a restarted job is already queued.
+        if self.active && !has_queued_voice_job() {
+            if let Some(tx) = MEDIA_TX.get() {
+                let _ = tx.send(MediaCmd::Resume);
+            }
         }
     }
 }
@@ -423,98 +584,24 @@ unsafe fn handle_voice_job(job: VoiceJob) {
         return;
     }
 
-    let ws_cfg = cfg.clone();
-    let job_id = job.id;
-    let (ws_tx, ws_rx) = mpsc::sync_channel::<Result<WinHttpWs, String>>(1);
-    thread::spawn(move || {
-        let res = (|| -> Result<WinHttpWs, String> {
-            let mut ws = WinHttpWs::connect(&api_key, true)?;
-            if !is_job_current(job_id) {
-                ws.close_clean();
-                return Err("Cancelled".to_string());
-            }
-            ws.send_text(&build_setup_message(&ws_cfg).to_string())?;
-            wait_setup_complete(&mut ws)?;
-            ws.send_text(&json!({ "realtimeInput": { "activityStart": {} } }).to_string())?;
-            Ok(ws)
-        })();
-        let _ = ws_tx.send(res);
-    });
+    let first_ws_rx = spawn_ws_connect(api_key.clone(), cfg.clone(), job.id);
+    // Pause playing media in parallel with WS handshake before opening the microphone.
+    let _media_guard = MediaResumeGuard::acquire(cfg.pause_media);
 
-    let capture_res = capture_and_stream_pcm(
-        &job,
-        &cfg,
-        probe.anchor,
-        &ws_rx,
-    );
+    let result = capture_and_translate_segments(&job, &cfg, &api_key, probe.anchor, first_ws_rx);
+    if !is_job_current(job.id) {
+        abort_active_ws();
+        return;
+    }
 
-    let mut ws = match capture_res {
-        Ok(Some(connected_ws)) => connected_ws,
+    let (roman, translated, partial_err) = match result {
+        Ok(Some(res)) => res,
         Ok(None) => {
-            if let Ok(Ok(mut w)) = ws_rx.try_recv() {
-                w.close_clean();
-            }
             abort_active_ws();
             return;
         }
         Err(msg) => {
-            if let Ok(Ok(mut w)) = ws_rx.try_recv() {
-                w.close_clean();
-            }
             abort_active_ws();
-            if is_job_current(job.id) {
-                suggest::show_translate_pill(
-                    &msg,
-                    job.target_hwnd,
-                    job.last_click,
-                    probe.anchor,
-                    PILL_ERROR_MS,
-                );
-            }
-            return;
-        }
-    };
-
-    if !is_job_current(job.id) {
-        ws.close_clean();
-        return;
-    }
-
-    if cfg.show_feedback {
-        suggest::show_translate_pill(
-            "Translating...",
-            job.target_hwnd,
-            job.last_click,
-            probe.anchor,
-            0,
-        );
-    }
-
-    if let Err(msg) = ws.send_text(&json!({ "realtimeInput": { "activityEnd": {} } }).to_string()) {
-        ws.close_clean();
-        if is_job_current(job.id) {
-            suggest::show_translate_pill(
-                &msg,
-                job.target_hwnd,
-                job.last_click,
-                probe.anchor,
-                PILL_ERROR_MS,
-            );
-        }
-        return;
-    }
-
-    let wait_for_idle = cfg.thinking_level != "minimal";
-    let response = read_live_translation(&mut ws, job.id, wait_for_idle);
-    ws.close_clean();
-
-    if !is_job_current(job.id) {
-        return;
-    }
-
-    let (roman_raw, translated_raw) = match response {
-        Ok(pair) => pair,
-        Err(msg) => {
             if msg.contains("429") || msg.contains("quota") || msg.contains("Rate") {
                 set_cooldown();
             }
@@ -529,8 +616,6 @@ unsafe fn handle_voice_job(job: VoiceJob) {
         }
     };
 
-    let roman = sanitize_voice_text(&roman_raw);
-    let translated = sanitize_voice_text(&translated_raw);
     let final_text = format_output(&cfg.output_format, &roman, &translated);
 
     if final_text.is_empty() {
@@ -563,7 +648,17 @@ unsafe fn handle_voice_job(job: VoiceJob) {
             None,
         );
         if inserted {
-            suggest::hide_translate_overlay();
+            if partial_err && cfg.show_feedback {
+                suggest::show_translate_pill(
+                    "Pasted partial dictation (1 segment failed)",
+                    job.target_hwnd,
+                    job.last_click,
+                    probe.anchor,
+                    PILL_INFO_MS,
+                );
+            } else {
+                suggest::hide_translate_overlay();
+            }
             return;
         }
     }
@@ -594,12 +689,93 @@ unsafe fn handle_voice_job(job: VoiceJob) {
 }
 
 #[cfg(windows)]
-unsafe fn capture_and_stream_pcm(
+fn spawn_ws_connect(
+    api_key: String,
+    cfg: VoiceConfig,
+    job_id: u64,
+) -> mpsc::Receiver<Result<WinHttpWs, String>> {
+    let (ws_tx, ws_rx) = mpsc::sync_channel::<Result<WinHttpWs, String>>(1);
+    thread::spawn(move || {
+        let res = (|| -> Result<WinHttpWs, String> {
+            let mut ws = WinHttpWs::connect(&api_key, true)?;
+            if !is_job_current(job_id) {
+                ws.close_clean();
+                return Err("Cancelled".to_string());
+            }
+            ws.send_text(&build_setup_message(&cfg).to_string())?;
+            wait_setup_complete(&mut ws)?;
+            ws.send_text(&json!({ "realtimeInput": { "activityStart": {} } }).to_string())?;
+            Ok(ws)
+        })();
+        let _ = ws_tx.send(res);
+    });
+    ws_rx
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn spawn_segment_finisher(
+    seg_idx: usize,
+    ws_opt: Option<WinHttpWs>,
+    ws_rx: Option<mpsc::Receiver<Result<WinHttpWs, String>>>,
+    ws_err: Option<String>,
+    mut pending: Vec<Vec<u8>>,
+    job_id: u64,
+    wait_for_idle: bool,
+    out_tx: mpsc::Sender<(usize, Result<(String, String), String>)>,
+) {
+    thread::spawn(move || {
+        let res = (|| -> Result<(String, String), String> {
+            if let Some(err) = ws_err {
+                if let Some(mut ws) = ws_opt {
+                    ws.close_clean();
+                }
+                return Err(err);
+            }
+            let mut ws = match ws_opt {
+                Some(w) => w,
+                None => match ws_rx {
+                    Some(rx) => match rx
+                        .recv_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS as u64 + 1000))
+                    {
+                        Ok(Ok(w)) => w,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => return Err("Timed out connecting to Gemini".to_string()),
+                    },
+                    None => return Err("Connection aborted".to_string()),
+                },
+            };
+            if !is_job_current(job_id) {
+                ws.close_clean();
+                return Err("Cancelled".to_string());
+            }
+            if !pending.is_empty() {
+                if let Err(e) = flush_audio_chunks(&mut ws, &mut pending) {
+                    ws.close_clean();
+                    return Err(e);
+                }
+            }
+            if let Err(e) = ws.send_text(&json!({ "realtimeInput": { "activityEnd": {} } }).to_string())
+            {
+                ws.close_clean();
+                return Err(e);
+            }
+            let out = read_live_translation(&mut ws, job_id, wait_for_idle);
+            ws.close_clean();
+            out
+        })();
+        let _ = out_tx.send((seg_idx, res));
+    });
+}
+
+#[cfg(windows)]
+unsafe fn capture_and_translate_segments(
     job: &VoiceJob,
     cfg: &VoiceConfig,
+    api_key: &str,
     anchor: Option<(i32, i32, i32)>,
-    ws_rx: &mpsc::Receiver<Result<WinHttpWs, String>>,
-) -> Result<Option<WinHttpWs>, String> {
+    first_ws_rx: mpsc::Receiver<Result<WinHttpWs, String>>,
+) -> Result<Option<(String, String, bool)>, String> {
     use windows_sys::Win32::Media::Audio::{
         waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
         waveInUnprepareHeader, HWAVEIN, WAVEFORMATEX, WAVEHDR,
@@ -658,16 +834,25 @@ unsafe fn capture_and_stream_pcm(
 
     RECORDING.store(true, Ordering::Release);
 
+    let wait_for_idle = cfg.thinking_level != "minimal";
+    let (seg_tx, seg_rx) = mpsc::channel::<(usize, Result<(String, String), String>)>();
+    let mut ws_rx: Option<mpsc::Receiver<Result<WinHttpWs, String>>> = Some(first_ws_rx);
     let mut ws_opt: Option<WinHttpWs> = None;
     let mut ws_err: Option<String> = None;
     let mut pending_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut pending_bytes: usize = 0;
     let mut pre_roll: Vec<Vec<u8>> = Vec::new();
     let mut total_recorded_bytes: usize = 0;
-    let mut any_speech = false;
-    let mut silent_run: usize = 0;
+    let mut seg_idx: usize = 0;
+    let mut in_flight: usize = 0;
+    let mut seg_speech_bytes: usize = 0;
+    let mut seg_any_speech = false;
+    let mut seg_silent_run: usize = 0;
+    let mut total_silent_run: usize = 0;
     let mut showed_listening = false;
     let mut stop_at: Option<Instant> = None;
     let mut next_buf_idx: usize = 0;
+    let session_started = Instant::now();
 
     loop {
         if !is_job_current(job.id) {
@@ -675,12 +860,21 @@ unsafe fn capture_and_stream_pcm(
         }
 
         if ws_opt.is_none() && ws_err.is_none() {
-            match ws_rx.try_recv() {
-                Ok(Ok(w)) => ws_opt = Some(w),
-                Ok(Err(e)) => ws_err = Some(e),
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    ws_err = Some("Connection aborted".to_string());
+            if let Some(rx) = ws_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(Ok(w)) => {
+                        ws_opt = Some(w);
+                        ws_rx = None;
+                    }
+                    Ok(Err(e)) => {
+                        ws_err = Some(e);
+                        ws_rx = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        ws_err = Some("Connection aborted".to_string());
+                        ws_rx = None;
+                    }
                 }
             }
         }
@@ -713,25 +907,39 @@ unsafe fn capture_and_stream_pcm(
 
                 let is_speech = pcm16_rms(&chunk) >= cfg.silence_rms as f32;
                 if is_speech {
-                    if !any_speech {
-                        any_speech = true;
+                    total_silent_run = 0;
+                    seg_silent_run = 0;
+                    seg_speech_bytes += n;
+                    if !seg_any_speech {
+                        seg_any_speech = true;
                         for pre in pre_roll.drain(..) {
-                            pending_chunks.push(pre);
+                            if pending_bytes + pre.len() <= MAX_PENDING_BYTES {
+                                pending_bytes += pre.len();
+                                pending_chunks.push(pre);
+                            }
                         }
                     }
-                    silent_run = 0;
-                    pending_chunks.push(chunk);
-                } else if any_speech {
-                    silent_run += 1;
-                    // Keep short pauses + 200ms tail; drop prolonged dead air to save 65K TPM.
-                    if silent_run <= MAX_SILENCE_CHUNKS {
+                    if pending_bytes + chunk.len() <= MAX_PENDING_BYTES {
+                        pending_bytes += chunk.len();
                         pending_chunks.push(chunk);
                     }
                 } else {
-                    if pre_roll.len() >= 2 {
-                        pre_roll.remove(0);
+                    total_silent_run += 1;
+                    if seg_any_speech {
+                        seg_silent_run += 1;
+                        // Keep short pauses + 200ms tail; drop prolonged dead air to save 65K TPM.
+                        if seg_silent_run <= MAX_SILENCE_CHUNKS
+                            && pending_bytes + chunk.len() <= MAX_PENDING_BYTES
+                        {
+                            pending_bytes += chunk.len();
+                            pending_chunks.push(chunk);
+                        }
+                    } else {
+                        if pre_roll.len() >= 2 {
+                            pre_roll.remove(0);
+                        }
+                        pre_roll.push(chunk);
                     }
-                    pre_roll.push(chunk);
                 }
             }
 
@@ -740,19 +948,62 @@ unsafe fn capture_and_stream_pcm(
             let _ = waveInAddBuffer(hwi, hdr.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
             next_buf_idx = (next_buf_idx + 1) % RING_BUFFERS;
 
-            if any_speech {
+            if seg_any_speech {
                 if let Some(ws) = ws_opt.as_mut() {
                     if let Err(e) = flush_audio_chunks(ws, &mut pending_chunks) {
                         ws_err = Some(e);
                         break;
                     }
+                    pending_bytes = 0;
+                }
+            }
+
+            // Two-stage silence-aware auto-split keeps mic open continuously without cutting mid-word.
+            let should_split = stop_at.is_none()
+                && seg_any_speech
+                && seg_idx + 1 < MAX_SEGMENTS
+                && (seg_speech_bytes >= HARD_SPLIT_SPEECH_BYTES
+                    || (seg_speech_bytes >= BREATH_SPLIT_SPEECH_BYTES
+                        && seg_silent_run >= BREATH_SILENCE_CHUNKS)
+                    || (seg_speech_bytes >= SOFT_SPLIT_SPEECH_BYTES
+                        && seg_silent_run >= MAX_SILENCE_CHUNKS));
+            if should_split {
+                spawn_segment_finisher(
+                    seg_idx,
+                    ws_opt.take(),
+                    ws_rx.take(),
+                    ws_err.take(),
+                    std::mem::take(&mut pending_chunks),
+                    job.id,
+                    wait_for_idle,
+                    seg_tx.clone(),
+                );
+                in_flight += 1;
+                seg_idx += 1;
+                seg_speech_bytes = 0;
+                seg_any_speech = false;
+                seg_silent_run = 0;
+                pending_bytes = 0;
+                pre_roll.clear();
+                ws_rx = Some(spawn_ws_connect(api_key.to_string(), cfg.clone(), job.id));
+                if cfg.show_feedback {
+                    suggest::show_translate_pill(
+                        &format!("● Listening · part {}", seg_idx + 1),
+                        job.target_hwnd,
+                        job.last_click,
+                        anchor,
+                        0,
+                    );
                 }
             }
         } else {
             thread::sleep(Duration::from_millis(10));
         }
 
-        if total_recorded_bytes >= MAX_RECORD_BYTES {
+        if session_started.elapsed().as_secs() >= MAX_SESSION_SECS
+            || total_silent_run >= DEAD_SILENCE_STOP_CHUNKS
+            || (seg_idx + 1 >= MAX_SEGMENTS && seg_speech_bytes >= HARD_SPLIT_SPEECH_BYTES)
+        {
             break;
         }
         if let Some(ts) = stop_at {
@@ -776,7 +1027,7 @@ unsafe fn capture_and_stream_pcm(
         return Ok(None);
     }
 
-    if total_recorded_bytes < MIN_RECORD_BYTES || !any_speech {
+    if in_flight == 0 && (total_recorded_bytes < MIN_RECORD_BYTES || !seg_any_speech) {
         if let Some(mut ws) = ws_opt {
             ws.close_clean();
         }
@@ -792,27 +1043,87 @@ unsafe fn capture_and_stream_pcm(
         return Ok(None);
     }
 
-    if let Some(err) = ws_err {
-        if let Some(mut ws) = ws_opt {
-            ws.close_clean();
+    if cfg.show_feedback {
+        suggest::show_translate_pill(
+            "Translating...",
+            job.target_hwnd,
+            job.last_click,
+            anchor,
+            0,
+        );
+    }
+
+    if seg_any_speech {
+        spawn_segment_finisher(
+            seg_idx,
+            ws_opt.take(),
+            ws_rx.take(),
+            ws_err.take(),
+            std::mem::take(&mut pending_chunks),
+            job.id,
+            wait_for_idle,
+            seg_tx.clone(),
+        );
+        in_flight += 1;
+    } else if let Some(mut ws) = ws_opt {
+        ws.close_clean();
+    }
+    drop(seg_tx);
+
+    let deadline = Instant::now()
+        + Duration::from_millis(RECEIVE_TIMEOUT_MS as u64 + CONNECT_TIMEOUT_MS as u64 + 2_000);
+    let mut results: Vec<(usize, Result<(String, String), String>)> = Vec::with_capacity(in_flight);
+    while results.len() < in_flight {
+        if !is_job_current(job.id) {
+            return Ok(None);
         }
-        return Err(err);
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(100));
+        match seg_rx.recv_timeout(step) {
+            Ok(item) => results.push(item),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 
-    let mut ws = match ws_opt {
-        Some(w) => w,
-        None => match ws_rx.recv_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS as u64 + 1000)) {
-            Ok(Ok(w)) => w,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("Timed out connecting to Gemini".to_string()),
-        },
-    };
+    results.sort_by_key(|(idx, _)| *idx);
+    let mut roman_parts: Vec<String> = Vec::new();
+    let mut translated_parts: Vec<String> = Vec::new();
+    let mut first_err: Option<String> = None;
 
-    if !pending_chunks.is_empty() {
-        flush_audio_chunks(&mut ws, &mut pending_chunks)?;
+    for (_, res) in results {
+        match res {
+            Ok((r, t)) => {
+                let r_clean = sanitize_voice_text(&r);
+                let t_clean = sanitize_voice_text(&t);
+                if !r_clean.is_empty() {
+                    roman_parts.push(r_clean);
+                }
+                if !t_clean.is_empty() {
+                    translated_parts.push(t_clean);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
 
-    Ok(Some(ws))
+    let joined_roman = roman_parts.join(" ");
+    let joined_translated = translated_parts.join(" ");
+    if joined_roman.is_empty() && joined_translated.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        return Ok(Some((String::new(), String::new(), false)));
+    }
+
+    Ok(Some((joined_roman, joined_translated, first_err.is_some())))
 }
 
 #[cfg(windows)]
@@ -1261,9 +1572,7 @@ impl WinHttpWs {
             if register_active {
                 if let Some(cell) = ACTIVE_WS.get() {
                     if let Ok(mut g) = cell.lock() {
-                        if let Some(prev) = g.replace(ws as isize) {
-                            WinHttpCloseHandle(prev as *mut core::ffi::c_void);
-                        }
+                        g.push(ws as isize);
                     }
                 }
             }
@@ -1370,8 +1679,8 @@ impl WinHttpWs {
                 .get()
                 .and_then(|c| c.lock().ok())
                 .map(|mut g| {
-                    if *g == Some(target) {
-                        *g = None;
+                    if let Some(pos) = g.iter().position(|&h| h == target) {
+                        g.swap_remove(pos);
                         true
                     } else {
                         false

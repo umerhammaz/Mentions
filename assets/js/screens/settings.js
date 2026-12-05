@@ -193,6 +193,7 @@ const screen = {
         voiceTargetLang: "en",
         voiceMode: "smart",
         voiceShowFeedback: true,
+        voicePauseMedia: true,
         voiceApiKeySet: false,
         ...VOICE_ADVANCED_DEFAULTS,
         pasteFileEnabled: true,
@@ -967,6 +968,16 @@ const screen = {
           toggleSwitch(settings.voiceShowFeedback !== false, (checked) => {
             settings.voiceShowFeedback = checked;
             save({ voiceShowFeedback: checked }, "voice", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Pause background media while speaking"),
+            h("span", { class: "t-caption" }, "Pauses playing music or videos on voice start and resumes once translated text appears.")
+          ),
+          toggleSwitch(settings.voicePauseMedia !== false, (checked) => {
+            settings.voicePauseMedia = checked;
+            save({ voicePauseMedia: checked }, "voice", status);
           })
         ),
         (() => {

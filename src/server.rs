@@ -843,6 +843,9 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         if let Some(pad) = body.get("voiceTailPadMs").and_then(|v| v.as_u64()) {
             s.settings.voice_tail_pad_ms = (pad as u32).min(crate::voice::MAX_TAIL_PAD_MS);
         }
+        if let Some(pm) = body.get("voicePauseMedia").and_then(|v| v.as_bool()) {
+            s.settings.voice_pause_media = pm;
+        }
         if let Some(pe) = body.get("pasteFileEnabled").and_then(|v| v.as_bool()) {
             s.settings.paste_file_enabled = pe;
         }
