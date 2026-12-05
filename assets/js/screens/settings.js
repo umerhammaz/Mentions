@@ -98,6 +98,13 @@ function formatShortcutLabel(raw) {
     .join(" + ");
 }
 
+function isModifierKeyEvent(e) {
+  return (
+    ["Control", "Alt", "AltGraph", "Shift", "Meta", "OS"].includes(e.key) ||
+    /^(Control|Alt|Shift|Meta)(Left|Right)$/.test(e.code || "")
+  );
+}
+
 function keyEventToShortcut(e) {
   const code = e.code || "";
   let key = null;
@@ -107,6 +114,7 @@ function keyEventToShortcut(e) {
   else if (code === "Space") key = "Space";
   else if (code === "Pause") key = "Pause";
   else if (code === "Insert") key = "Insert";
+  else if (code === "Delete") key = "Delete";
   if (!key) return null;
 
   const isFn = /^F([1-9]|1[0-9]|2[0-4])$/.test(key) || key === "Pause";
@@ -475,8 +483,8 @@ const screen = {
       };
 
       function startRecordShortcut() {
-        stopRecordVoiceShortcut();
-        stopRecordPasteFileShortcut();
+        stopRecordVoiceShortcut(true);
+        stopRecordPasteFileShortcut(true);
         isRecordingShortcut = true;
         recordBtn.textContent = "Press keys or Mouse 3/4/5...";
         shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro (map button 6+ to F13–F24). Esc cancels.";
@@ -485,13 +493,15 @@ const screen = {
         window.addEventListener("mousedown", onRecordMousedown, true);
       }
 
-      stopRecordShortcut = () => {
+      stopRecordShortcut = (keepDaemonRecording = false) => {
         if (!isRecordingShortcut) return;
         isRecordingShortcut = false;
         recordBtn.textContent = "Record shortcut";
         window.removeEventListener("keydown", onRecordKeydown, true);
         window.removeEventListener("mousedown", onRecordMousedown, true);
-        request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+        if (!keepDaemonRecording) {
+          request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+        }
       };
 
       const targetSelect = h("select", {
@@ -664,8 +674,8 @@ const screen = {
             stopRecordVoiceShortcut();
             return;
           }
-          stopRecordShortcut();
-          stopRecordPasteFileShortcut();
+          stopRecordShortcut(true);
+          stopRecordPasteFileShortcut(true);
           startRecordVoiceShortcut();
         },
       }, "Record shortcut");
@@ -723,13 +733,15 @@ const screen = {
         window.addEventListener("mousedown", onRecordVoiceMousedown, true);
       }
 
-      stopRecordVoiceShortcut = () => {
+      stopRecordVoiceShortcut = (keepDaemonRecording = false) => {
         if (!isRecordingVoiceShortcut) return;
         isRecordingVoiceShortcut = false;
         recordBtn.textContent = "Record shortcut";
         window.removeEventListener("keydown", onRecordVoiceKeydown, true);
         window.removeEventListener("mousedown", onRecordVoiceMousedown, true);
-        request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+        if (!keepDaemonRecording) {
+          request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+        }
       };
 
       const keyStatus = h(
@@ -1261,6 +1273,11 @@ const screen = {
             shortcutBadge.textContent = formatShortcutLabel(res.pasteFileShortcut);
             shortcutHint.textContent = pasteShortcutHintText(res.pasteFileShortcut);
           } else {
+            if (res) {
+              const msg = "Update the Windows app to v0.1.10+ to use Paste as File.";
+              shortcutHint.textContent = msg;
+              toast({ message: msg });
+            }
             presetSelect.value = PASTE_FILE_SHORTCUT_PRESETS.some((p) => p.id === settings.pasteFileShortcut)
               ? settings.pasteFileShortcut
               : "";
@@ -1281,8 +1298,8 @@ const screen = {
             stopRecordPasteFileShortcut();
             return;
           }
-          stopRecordShortcut();
-          stopRecordVoiceShortcut();
+          stopRecordShortcut(true);
+          stopRecordVoiceShortcut(true);
           startRecordPasteFileShortcut();
         },
       }, "Record shortcut");
@@ -1297,18 +1314,22 @@ const screen = {
             ? res.pasteFileShortcut
             : "";
           shortcutHint.textContent = pasteShortcutHintText(res.pasteFileShortcut);
+        } else if (res) {
+          const msg = "Update the Windows app to v0.1.10+ to use Paste as File.";
+          shortcutHint.textContent = msg;
+          toast({ message: msg });
         }
       }
 
       const onRecordPasteKeydown = async (e) => {
-        if (!isRecordingPasteFileShortcut) return;
+        if (!isRecordingPasteFileShortcut || e.repeat) return;
         e.preventDefault();
         e.stopPropagation();
         if (e.key === "Escape") {
           stopRecordPasteFileShortcut();
           return;
         }
-        if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+        if (isModifierKeyEvent(e)) return;
         const parsed = keyEventToShortcut(e);
         if (!parsed) {
           shortcutHint.textContent = "Use keys with Ctrl/Alt, F1–F24, or Mouse 3/4/5.";
@@ -1331,22 +1352,30 @@ const screen = {
         await applyRecordedPasteFileShortcut(parsed.value);
       };
 
+      const onRecordPasteBlur = () => stopRecordPasteFileShortcut();
+
       function startRecordPasteFileShortcut() {
         isRecordingPasteFileShortcut = true;
+        recordBtn.blur();
         recordBtn.textContent = "Press keys or Mouse 3/4/5...";
         shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro. Esc cancels.";
         request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
         window.addEventListener("keydown", onRecordPasteKeydown, true);
         window.addEventListener("mousedown", onRecordPasteMousedown, true);
+        window.addEventListener("blur", onRecordPasteBlur);
       }
 
-      stopRecordPasteFileShortcut = () => {
+      stopRecordPasteFileShortcut = (keepDaemonRecording = false) => {
         if (!isRecordingPasteFileShortcut) return;
         isRecordingPasteFileShortcut = false;
         recordBtn.textContent = "Record shortcut";
+        shortcutHint.textContent = pasteShortcutHintText(settings.pasteFileShortcut || "Alt+Shift+V");
         window.removeEventListener("keydown", onRecordPasteKeydown, true);
         window.removeEventListener("mousedown", onRecordPasteMousedown, true);
-        request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+        window.removeEventListener("blur", onRecordPasteBlur);
+        if (!keepDaemonRecording) {
+          request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+        }
       };
 
       const retentionInput = h("input", {
