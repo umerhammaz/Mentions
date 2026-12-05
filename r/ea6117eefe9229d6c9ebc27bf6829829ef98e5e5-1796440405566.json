@@ -1,0 +1,105 @@
+{
+  "v": 2,
+  "id": "zc_mx9u8ggp_zs6l",
+  "sid": "s_mx9u8ggm_rx26",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796440405566,
+  "sha": "ea6117eefe9229d6c9ebc27bf6829829ef98e5e5",
+  "branch": "main",
+  "delivery": "direct",
+  "msgSubj": "feat(sync): Synchronized 9 file(s) across 1 prompt turn(s)",
+  "msgHash": "b3b9aaad4cccf921",
+  "files": [
+    [
+      "src/paste_file.rs",
+      "a",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/main.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/store.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/server.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/injector.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/hook.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/tray.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/settings.js",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "test/stub-daemon.cjs",
+      "m",
+      "ai",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 9,
+    "add": 1,
+    "mod": 8,
+    "del": 0,
+    "src": {
+      "ai": 9
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 1,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 7008,
+  "hash": "e7b9881a664a6f47"
+}
