@@ -25,6 +25,7 @@ const ID_PAIR: usize = 1002;
 const ID_COPY_PAIR: usize = 1007;
 const ID_TOGGLE_PAUSE: usize = 1003;
 const ID_TOGGLE_TRANSLATE: usize = 1010;
+const ID_TOGGLE_PASTE_FILE: usize = 1011;
 const ID_CHECK_UPDATE: usize = 1008;
 const ID_INSTALL_UPDATE: usize = 1009;
 const ID_RESTART: usize = 1006;
@@ -141,6 +142,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
                     ID_COPY_PAIR => copy_pair_code_to_clipboard(),
                     ID_TOGGLE_PAUSE => toggle_pause(),
                     ID_TOGGLE_TRANSLATE => toggle_translate(),
+                    ID_TOGGLE_PASTE_FILE => toggle_paste_file(),
                     ID_CHECK_UPDATE => crate::updater::trigger_check(false),
                     ID_INSTALL_UPDATE => crate::updater::trigger_install(),
                     ID_RESTART => crate::restart_daemon(),
@@ -167,13 +169,22 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         let Some(ctx) = TRAY_CTX.get() else {
             return;
         };
-        let (paused, translate_enabled, translate_shortcut, code) = {
+        let (
+            paused,
+            translate_enabled,
+            translate_shortcut,
+            paste_file_enabled,
+            paste_file_shortcut,
+            code,
+        ) = {
             let mut s = ctx.state.lock().unwrap();
             let c = s.get_or_create_pair_code();
             (
                 s.settings.paused,
                 s.settings.translate_enabled,
                 s.settings.translate_shortcut.clone(),
+                s.settings.paste_file_enabled,
+                s.settings.paste_file_shortcut.clone(),
                 c,
             )
         };
@@ -207,6 +218,15 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
                 .encode_utf16()
                 .collect()
         };
+        let paste_file_lbl: Vec<u16> = if paste_file_enabled {
+            format!("Disable Paste as File ({})\0", paste_file_shortcut)
+                .encode_utf16()
+                .collect()
+        } else {
+            format!("Enable Paste as File ({})\0", paste_file_shortcut)
+                .encode_utf16()
+                .collect()
+        };
         let update_st = crate::updater::get_status();
         let check_lbl: Vec<u16> = "Check for Updates\0".encode_utf16().collect();
         let restart_lbl: Vec<u16> = "Restart Mentions\0".encode_utf16().collect();
@@ -228,6 +248,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         AppendMenuW(menu, MF_STRING, ID_COPY_PAIR, copy_pair_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE_PAUSE, pause_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE_TRANSLATE, translate_lbl.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TOGGLE_PASTE_FILE, paste_file_lbl.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_RESTART, restart_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_lbl.as_ptr());
@@ -353,6 +374,16 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         };
         let mut s = ctx.state.lock().unwrap();
         s.settings.translate_enabled = !s.settings.translate_enabled;
+        s.save_settings();
+        crate::hook::refresh_hook_snapshot(&s);
+    }
+
+    fn toggle_paste_file() {
+        let Some(ctx) = TRAY_CTX.get() else {
+            return;
+        };
+        let mut s = ctx.state.lock().unwrap();
+        s.settings.paste_file_enabled = !s.settings.paste_file_enabled;
         s.save_settings();
         crate::hook::refresh_hook_snapshot(&s);
     }

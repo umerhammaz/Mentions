@@ -2,6 +2,7 @@
 
 mod hook;
 mod injector;
+mod paste_file;
 mod server;
 mod store;
 mod suggest;
@@ -47,10 +48,10 @@ fn main() {
     tray::install_shortcuts_if_needed();
 
     let state = Arc::new(Mutex::new(AppState::load()));
-    let port = {
+    let (port, paste_retention) = {
         let s = state.lock().unwrap();
         store::sync_autostart(s.settings.autostart);
-        s.settings.port
+        (s.settings.port, s.settings.paste_file_retention_hours)
     };
 
     let guard = match acquire_or_replace_instance(port) {
@@ -66,6 +67,9 @@ fn main() {
 
     let ws_hub = server::WsHub::new();
 
+    thread::spawn(move || {
+        paste_file::cleanup_pastes(paste_retention);
+    });
     injector::init_injector_state(Arc::clone(&state));
     suggest::start_suggest_engine();
     translate::start_translate_engine(Arc::clone(&state));

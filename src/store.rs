@@ -173,6 +173,14 @@ pub struct Settings {
     pub voice_silence_rms: u32,
     #[serde(rename = "voiceTailPadMs", default = "default_voice_tail_pad_ms")]
     pub voice_tail_pad_ms: u32,
+    #[serde(rename = "pasteFileEnabled", default = "default_paste_file_enabled")]
+    pub paste_file_enabled: bool,
+    #[serde(rename = "pasteFileShortcut", default = "default_paste_file_shortcut")]
+    pub paste_file_shortcut: String,
+    #[serde(rename = "pasteFileFallback", default = "default_paste_file_fallback")]
+    pub paste_file_fallback: String,
+    #[serde(rename = "pasteFileRetentionHours", default = "default_paste_file_retention_hours")]
+    pub paste_file_retention_hours: u32,
 }
 
 fn default_suggest_popup() -> bool {
@@ -263,6 +271,22 @@ fn default_voice_tail_pad_ms() -> u32 {
     180
 }
 
+fn default_paste_file_enabled() -> bool {
+    true
+}
+
+fn default_paste_file_shortcut() -> String {
+    "Alt+Shift+V".to_string()
+}
+
+fn default_paste_file_fallback() -> String {
+    "atpath".to_string()
+}
+
+fn default_paste_file_retention_hours() -> u32 {
+    24
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -295,6 +319,10 @@ impl Default for Settings {
             voice_override_prompt: default_voice_override_prompt(),
             voice_silence_rms: default_voice_silence_rms(),
             voice_tail_pad_ms: default_voice_tail_pad_ms(),
+            paste_file_enabled: default_paste_file_enabled(),
+            paste_file_shortcut: default_paste_file_shortcut(),
+            paste_file_fallback: default_paste_file_fallback(),
+            paste_file_retention_hours: default_paste_file_retention_hours(),
         }
     }
 }

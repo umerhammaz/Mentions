@@ -1,4 +1,6 @@
 use crate::store::AppState;
+#[cfg(windows)]
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
@@ -60,10 +62,21 @@ enum WorkerJob {
     CopyText {
         text: String,
     },
+    PasteAsFile {
+        seq_id: u64,
+        target_hwnd: isize,
+        last_click: Option<(isize, i32, i32)>,
+        expected_input_gen: u64,
+        restore_clipboard: bool,
+        fallback: String,
+        retention_hours: u32,
+    },
 }
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static INJECTOR_BUSY: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static PASTE_FILE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
 #[cfg(windows)]
 static WORKER: OnceLock<Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>> = OnceLock::new();
@@ -215,6 +228,42 @@ pub(crate) fn copy_text_to_clipboard(text: String) {
     enqueue_worker(WorkerJob::CopyText { text });
 }
 
+#[cfg(windows)]
+pub(crate) fn paste_as_file(
+    target_hwnd: isize,
+    last_click: Option<(isize, i32, i32)>,
+    expected_input_gen: u64,
+    restore_clipboard: bool,
+    fallback: &str,
+    retention_hours: u32,
+) {
+    if PASTE_FILE_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let seq_id = JOB_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    enqueue_worker(WorkerJob::PasteAsFile {
+        seq_id,
+        target_hwnd,
+        last_click,
+        expected_input_gen,
+        restore_clipboard,
+        fallback: fallback.to_string(),
+        retention_hours,
+    });
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) fn paste_as_file(
+    _target_hwnd: isize,
+    _last_click: Option<(isize, i32, i32)>,
+    _expected_input_gen: u64,
+    _restore_clipboard: bool,
+    _fallback: &str,
+    _retention_hours: u32,
+) {
+}
+
 #[allow(dead_code)]
 #[cfg(windows)]
 pub fn expand_text(
@@ -321,6 +370,79 @@ const OPEN_CLIPBOARD_POLL_MS: u64 = 25;
 const OPEN_CLIPBOARD_MAX_POLLS: usize = 32;
 #[cfg(windows)]
 const UNICODE_CHUNK_CHARS: usize = 32;
+#[cfg(windows)]
+const CF_BITMAP: u32 = 2;
+#[cfg(windows)]
+const CF_DIB: u32 = 8;
+#[cfg(windows)]
+const CF_UNICODETEXT_FMT: u32 = 13;
+#[cfg(windows)]
+const CF_HDROP: u32 = 15;
+#[cfg(windows)]
+const CF_DIBV5: u32 = 17;
+#[cfg(windows)]
+const DROPEFFECT_COPY: u32 = 1;
+#[cfg(windows)]
+const WM_RENDERFORMAT: u32 = 0x0305;
+#[cfg(windows)]
+const WM_RENDERALLFORMATS: u32 = 0x0306;
+#[cfg(windows)]
+const WM_DESTROYCLIPBOARD: u32 = 0x0307;
+#[cfg(windows)]
+const DROP_ACCEPT_TIMEOUT_MS: u64 = 500;
+#[cfg(windows)]
+const DROP_POLL_STEP_MS: u64 = 10;
+
+#[cfg(windows)]
+struct DelayedDropState {
+    dropfiles_bytes: Vec<u8>,
+    target_hwnd: isize,
+    target_pid: u32,
+    expected_seq: u32,
+    ctrl_v_sent: bool,
+    rendered_before_paste: bool,
+    rendered_by_target: bool,
+    rendered_ambiguous: bool,
+    lost_ownership: bool,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static DELAYED_DROP: RefCell<Option<DelayedDropState>> = RefCell::new(None);
+}
+
+#[cfg(windows)]
+struct PasteFileGuard;
+
+#[cfg(windows)]
+impl Drop for PasteFileGuard {
+    fn drop(&mut self) {
+        PASTE_FILE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+struct DelayedDropGuard;
+
+#[cfg(windows)]
+impl Drop for DelayedDropGuard {
+    fn drop(&mut self) {
+        DELAYED_DROP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(windows)]
+enum ClipboardInspect {
+    Empty,
+    PassThrough,
+    TooLarge,
+    Text {
+        text: String,
+        snapshot: Option<ClipboardSnapshot>,
+    },
+}
 
 #[cfg(windows)]
 struct BusyGuard;
@@ -566,6 +688,28 @@ unsafe fn run_worker(queue: Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>) {
             WorkerJob::CopyText { text } => {
                 let _ = write_plain_clipboard(owner_hwnd, &text);
             }
+            WorkerJob::PasteAsFile {
+                seq_id,
+                target_hwnd,
+                last_click,
+                expected_input_gen,
+                restore_clipboard,
+                fallback,
+                retention_hours,
+            } => {
+                let _paste_guard = PasteFileGuard;
+                handle_paste_as_file(
+                    &queue,
+                    owner_hwnd,
+                    seq_id,
+                    target_hwnd,
+                    last_click,
+                    expected_input_gen,
+                    restore_clipboard,
+                    &fallback,
+                    retention_hours,
+                );
+            }
         }
     }
 }
@@ -746,18 +890,101 @@ pub(crate) unsafe fn focused_window_for(target_hwnd: isize) -> isize {
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn clipboard_owner_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardSequenceNumber, GetOpenClipboardWindow, OpenClipboard,
+        SetClipboardData,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetWindowThreadProcessId};
+
+    match msg {
+        WM_RENDERFORMAT => {
+            if wparam as u32 == CF_HDROP {
+                DELAYED_DROP.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let Some(st) = slot.as_mut() else {
+                        return;
+                    };
+                    let Some(hmem) = alloc_hglobal_bytes(&st.dropfiles_bytes) else {
+                        return;
+                    };
+                    if SetClipboardData(CF_HDROP, hmem).is_null() {
+                        GlobalFree(hmem);
+                        return;
+                    }
+                    st.expected_seq = GetClipboardSequenceNumber();
+                    if !st.ctrl_v_sent {
+                        st.rendered_before_paste = true;
+                        return;
+                    }
+                    let req_hwnd = GetOpenClipboardWindow();
+                    if req_hwnd.is_null() {
+                        if is_same_target_window(st.target_hwnd) {
+                            st.rendered_by_target = true;
+                        } else {
+                            st.rendered_ambiguous = true;
+                        }
+                        return;
+                    }
+                    let mut req_pid: u32 = 0;
+                    GetWindowThreadProcessId(req_hwnd, &mut req_pid);
+                    if req_pid != 0 && req_pid == st.target_pid {
+                        st.rendered_by_target = true;
+                    } else {
+                        st.rendered_ambiguous = true;
+                    }
+                });
+            }
+            0
+        }
+        WM_RENDERALLFORMATS => {
+            DELAYED_DROP.with(|cell| {
+                let slot = cell.borrow();
+                let Some(st) = slot.as_ref() else {
+                    return;
+                };
+                if OpenClipboard(hwnd) != 0 {
+                    if let Some(hmem) = alloc_hglobal_bytes(&st.dropfiles_bytes) {
+                        if SetClipboardData(CF_HDROP, hmem).is_null() {
+                            GlobalFree(hmem);
+                        }
+                    }
+                    CloseClipboard();
+                }
+            });
+            0
+        }
+        WM_DESTROYCLIPBOARD => {
+            DELAYED_DROP.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.lost_ownership = true;
+                }
+            });
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(windows)]
 unsafe fn create_clipboard_owner_window() -> windows_sys::Win32::Foundation::HWND {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WNDCLASSW,
+        CreateWindowExW, RegisterClassW, WNDCLASSW,
     };
 
     let hinstance = GetModuleHandleW(std::ptr::null());
     let class_name: Vec<u16> = "MentionsClipboardOwnerClass\0".encode_utf16().collect();
     let wc = WNDCLASSW {
         style: 0,
-        lpfnWndProc: Some(DefWindowProcW),
+        lpfnWndProc: Some(clipboard_owner_wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
@@ -1412,13 +1639,538 @@ unsafe fn write_clipboard_text(
     }
 
     if stealth {
-        set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing\0", 1);
-        set_clipboard_dword_flag("CanIncludeInClipboardHistory\0", 0);
-        set_clipboard_dword_flag("CanUploadToCloudClipboard\0", 0);
+        set_stealth_clipboard_flags();
     }
 
     CloseClipboard();
     true
+}
+
+#[cfg(windows)]
+unsafe fn set_stealth_clipboard_flags() {
+    set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing\0", 1);
+    set_clipboard_dword_flag("CanIncludeInClipboardHistory\0", 0);
+    set_clipboard_dword_flag("CanUploadToCloudClipboard\0", 0);
+}
+
+#[cfg(windows)]
+unsafe fn alloc_hglobal_bytes(bytes: &[u8]) -> Option<*mut std::ffi::c_void> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if hmem.is_null() {
+        return None;
+    }
+    let dst = GlobalLock(hmem) as *mut u8;
+    if dst.is_null() {
+        GlobalFree(hmem);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    GlobalUnlock(hmem);
+    Some(hmem)
+}
+
+#[cfg(windows)]
+unsafe fn clipboard_dword_flag_matches(name: &str, pred: impl FnOnce(u32) -> bool) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    let fmt = RegisterClipboardFormatW(wide.as_ptr());
+    if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
+        return false;
+    }
+    let handle = GetClipboardData(fmt);
+    if handle.is_null() || GlobalSize(handle) < 4 {
+        return false;
+    }
+    let ptr = GlobalLock(handle) as *const u32;
+    if ptr.is_null() {
+        return false;
+    }
+    let val = *ptr;
+    GlobalUnlock(handle);
+    pred(val)
+}
+
+#[cfg(windows)]
+unsafe fn inspect_clipboard_for_paste_file(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    restore_clipboard: bool,
+) -> ClipboardInspect {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EnumClipboardFormats, GetClipboardData, IsClipboardFormatAvailable,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    if !open_clipboard_with_retry(owner_hwnd, 15) {
+        return ClipboardInspect::Empty;
+    }
+
+    // Never persist password-manager or privacy-flagged clipboard entries to disk.
+    if clipboard_dword_flag_matches("ExcludeClipboardContentFromMonitorProcessing\0", |v| v != 0)
+        || clipboard_dword_flag_matches("CanIncludeInClipboardHistory\0", |v| v == 0)
+    {
+        CloseClipboard();
+        return ClipboardInspect::PassThrough;
+    }
+
+    if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+        CloseClipboard();
+        return ClipboardInspect::PassThrough;
+    }
+
+    if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT) == 0 {
+        let has_image = IsClipboardFormatAvailable(CF_DIB) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5) != 0
+            || IsClipboardFormatAvailable(CF_BITMAP) != 0;
+        CloseClipboard();
+        return if has_image {
+            ClipboardInspect::PassThrough
+        } else {
+            ClipboardInspect::Empty
+        };
+    }
+
+    let handle = GetClipboardData(CF_UNICODETEXT_FMT);
+    if handle.is_null() {
+        CloseClipboard();
+        return ClipboardInspect::Empty;
+    }
+    let size = GlobalSize(handle);
+    if size == 0 {
+        CloseClipboard();
+        return ClipboardInspect::Empty;
+    }
+    if size > crate::paste_file::MAX_CLIPBOARD_BYTES {
+        CloseClipboard();
+        return ClipboardInspect::TooLarge;
+    }
+    let ptr = GlobalLock(handle) as *const u16;
+    if ptr.is_null() {
+        CloseClipboard();
+        return ClipboardInspect::Empty;
+    }
+    let units = std::slice::from_raw_parts(ptr, size / 2);
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    let text = String::from_utf16_lossy(&units[..end]);
+    let raw_utf16_bytes = if restore_clipboard {
+        let mut bytes = Vec::with_capacity((end + 1) * 2);
+        for &u in &units[..end] {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        Some(bytes)
+    } else {
+        None
+    };
+    GlobalUnlock(handle);
+
+    if text.is_empty() {
+        CloseClipboard();
+        return ClipboardInspect::Empty;
+    }
+
+    let snapshot = raw_utf16_bytes.map(|utf16_bytes| {
+        let mut formats = vec![(CF_UNICODETEXT_FMT, utf16_bytes)];
+        let mut extra_bytes = 0usize;
+        let mut fmt = EnumClipboardFormats(0);
+        while fmt != 0 {
+            if !matches!(fmt, 1 | 7 | 13) {
+                if let Some(limit) = allowed_format_limit(fmt) {
+                    let h = GetClipboardData(fmt);
+                    if !h.is_null() {
+                        let sz = GlobalSize(h);
+                        if sz > 0 && sz <= limit && extra_bytes + sz <= MAX_SNAPSHOT_TOTAL_BYTES {
+                            let p = GlobalLock(h) as *const u8;
+                            if !p.is_null() {
+                                let b = std::slice::from_raw_parts(p, sz).to_vec();
+                                GlobalUnlock(h);
+                                extra_bytes += sz;
+                                formats.push((fmt, b));
+                            }
+                        }
+                    }
+                }
+            }
+            fmt = EnumClipboardFormats(fmt);
+        }
+        ClipboardSnapshot {
+            was_empty: false,
+            formats,
+        }
+    });
+
+    CloseClipboard();
+    ClipboardInspect::Text { text, snapshot }
+}
+
+#[cfg(windows)]
+unsafe fn write_delayed_drop_clipboard(
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    dropfiles_bytes: Vec<u8>,
+    target_hwnd: isize,
+    target_pid: u32,
+) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+        SetClipboardData,
+    };
+
+    if !open_clipboard_with_retry(owner_hwnd, 15) {
+        return false;
+    }
+    if EmptyClipboard() == 0 {
+        CloseClipboard();
+        return false;
+    }
+
+    // Populate after EmptyClipboard so any prior WM_DESTROYCLIPBOARD does not flag this job.
+    DELAYED_DROP.with(|cell| {
+        *cell.borrow_mut() = Some(DelayedDropState {
+            dropfiles_bytes,
+            target_hwnd,
+            target_pid,
+            expected_seq: 0,
+            ctrl_v_sent: false,
+            rendered_before_paste: false,
+            rendered_by_target: false,
+            rendered_ambiguous: false,
+            lost_ownership: false,
+        });
+    });
+
+    let _ = SetClipboardData(CF_HDROP, std::ptr::null_mut());
+    if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+        DELAYED_DROP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        CloseClipboard();
+        return false;
+    }
+
+    set_clipboard_dword_flag("Preferred DropEffect\0", DROPEFFECT_COPY);
+    set_stealth_clipboard_flags();
+    CloseClipboard();
+
+    let seq = GetClipboardSequenceNumber();
+    DELAYED_DROP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.expected_seq = seq;
+        }
+    });
+    true
+}
+
+#[cfg(windows)]
+fn format_line_count(lines: usize) -> String {
+    if lines == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{} lines", lines)
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn handle_paste_as_file(
+    queue: &Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>,
+    owner_hwnd: windows_sys::Win32::Foundation::HWND,
+    seq_id: u64,
+    target_hwnd: isize,
+    last_click: Option<(isize, i32, i32)>,
+    expected_input_gen: u64,
+    restore_clipboard: bool,
+    fallback: &str,
+    retention_hours: u32,
+) {
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardSequenceNumber, SetClipboardData,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let _drop_guard = DelayedDropGuard;
+
+    if !is_same_target_window(target_hwnd) || crate::hook::input_generation() != expected_input_gen
+    {
+        return;
+    }
+
+    let is_terminal = is_terminal_window(target_hwnd);
+
+    let (text, snapshot) = match inspect_clipboard_for_paste_file(owner_hwnd, restore_clipboard) {
+        ClipboardInspect::Empty => {
+            crate::suggest::show_translate_pill(
+                "Clipboard has no text",
+                target_hwnd,
+                last_click,
+                None,
+                1600,
+            );
+            return;
+        }
+        ClipboardInspect::TooLarge => {
+            crate::suggest::show_translate_pill(
+                "Clipboard exceeds 64 MB limit",
+                target_hwnd,
+                last_click,
+                None,
+                2000,
+            );
+            return;
+        }
+        ClipboardInspect::PassThrough => {
+            release_held_modifiers();
+            thread::sleep(Duration::from_millis(MODIFIER_SETTLE_MS));
+            if is_same_target_window(target_hwnd)
+                && crate::hook::input_generation() == expected_input_gen
+            {
+                let _ = if is_terminal {
+                    send_shift_insert()
+                } else {
+                    send_ctrl_v()
+                };
+            }
+            return;
+        }
+        ClipboardInspect::Text { text, snapshot } => (text, snapshot),
+    };
+
+    if is_terminal && fallback == "none" {
+        crate::suggest::show_translate_pill(
+            "Paste as File fallback is Off",
+            target_hwnd,
+            last_click,
+            None,
+            1600,
+        );
+        return;
+    }
+
+    let (path, lines) = match crate::paste_file::write_paste_file(&text) {
+        Ok(res) => res,
+        Err(_) => {
+            crate::suggest::show_translate_pill(
+                "Couldn't save paste file",
+                target_hwnd,
+                last_click,
+                None,
+                2000,
+            );
+            return;
+        }
+    };
+
+    if !is_same_target_window(target_hwnd) || crate::hook::input_generation() != expected_input_gen
+    {
+        return;
+    }
+
+    if is_terminal {
+        let Some(path_text) = crate::paste_file::format_fallback_text(&path, fallback) else {
+            return;
+        };
+        release_held_modifiers();
+        if !write_stealth_clipboard(owner_hwnd, &path_text) {
+            return;
+        }
+        let seq_after = GetClipboardSequenceNumber();
+        thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
+        let still_ok = is_same_target_window(target_hwnd)
+            && crate::hook::input_generation() == expected_input_gen
+            && JOB_SEQ.load(Ordering::Acquire) == seq_id
+            && GetClipboardSequenceNumber() == seq_after;
+        if still_ok && send_shift_insert() {
+            crate::suggest::show_translate_pill(
+                &format!("Pasted file path ({})", format_line_count(lines)),
+                target_hwnd,
+                last_click,
+                None,
+                1600,
+            );
+        }
+        if let Some(snap) = snapshot {
+            if still_ok {
+                finish_clipboard_restore(queue, owner_hwnd, seq_id, seq_after, 0, &snap);
+            } else {
+                restore_clipboard_snapshot(owner_hwnd, &snap, seq_after);
+            }
+        }
+        crate::paste_file::cleanup_pastes(retention_hours);
+        return;
+    }
+
+    let dropfiles_bytes = crate::paste_file::build_dropfiles_bytes(&path);
+    let mut target_pid: u32 = 0;
+    if target_hwnd != 0 {
+        GetWindowThreadProcessId(target_hwnd as HWND, &mut target_pid);
+    }
+
+    release_held_modifiers();
+    if !write_delayed_drop_clipboard(owner_hwnd, dropfiles_bytes.clone(), target_hwnd, target_pid) {
+        return;
+    }
+
+    for _ in 0..3 {
+        pump_owner_messages(owner_hwnd);
+        thread::sleep(Duration::from_millis(PASTE_SETTLE_MS / 3));
+    }
+    pump_owner_messages(owner_hwnd);
+
+    let (lost_pre, seq_pre) = DELAYED_DROP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or((true, 0), |st| (st.lost_ownership, st.expected_seq))
+    });
+    let ready = !lost_pre
+        && is_same_target_window(target_hwnd)
+        && crate::hook::input_generation() == expected_input_gen
+        && JOB_SEQ.load(Ordering::Acquire) == seq_id
+        && GetClipboardSequenceNumber() == seq_pre;
+    if !ready {
+        DELAYED_DROP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        if !lost_pre {
+            if let Some(snap) = snapshot {
+                restore_clipboard_snapshot(owner_hwnd, &snap, seq_pre);
+            }
+        }
+        crate::paste_file::cleanup_pastes(retention_hours);
+        return;
+    }
+
+    DELAYED_DROP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.ctrl_v_sent = true;
+        }
+    });
+
+    if !send_ctrl_v() {
+        DELAYED_DROP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        if let Some(snap) = snapshot {
+            restore_clipboard_snapshot(owner_hwnd, &snap, seq_pre);
+        }
+        crate::paste_file::cleanup_pastes(retention_hours);
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(DROP_ACCEPT_TIMEOUT_MS);
+    loop {
+        pump_owner_messages(owner_hwnd);
+        let done = DELAYED_DROP.with(|cell| {
+            cell.borrow().as_ref().map_or(true, |st| {
+                st.rendered_by_target
+                    || st.rendered_ambiguous
+                    || st.rendered_before_paste
+                    || st.lost_ownership
+            })
+        });
+        if done
+            || Instant::now() >= deadline
+            || JOB_SEQ.load(Ordering::Acquire) != seq_id
+            || !is_same_target_window(target_hwnd)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(DROP_POLL_STEP_MS));
+    }
+    pump_owner_messages(owner_hwnd);
+
+    let (accepted_or_unknown, lost, expected_seq) = DELAYED_DROP.with(|cell| {
+        cell.borrow().as_ref().map_or((false, true, 0), |st| {
+            (
+                st.rendered_by_target || st.rendered_ambiguous || st.rendered_before_paste,
+                st.lost_ownership,
+                st.expected_seq,
+            )
+        })
+    });
+    DELAYED_DROP.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+
+    if accepted_or_unknown {
+        crate::suggest::show_translate_pill(
+            &format!("Pasted as file ({})", format_line_count(lines)),
+            target_hwnd,
+            last_click,
+            None,
+            1600,
+        );
+        if !lost {
+            if let Some(snap) = snapshot {
+                finish_clipboard_restore(queue, owner_hwnd, seq_id, expected_seq, 0, &snap);
+            }
+        }
+    } else if !lost {
+        let can_fallback = is_same_target_window(target_hwnd)
+            && crate::hook::input_generation() == expected_input_gen
+            && JOB_SEQ.load(Ordering::Acquire) == seq_id
+            && GetClipboardSequenceNumber() == expected_seq;
+        if can_fallback {
+            if let Some(path_text) = crate::paste_file::format_fallback_text(&path, fallback) {
+                if write_stealth_clipboard(owner_hwnd, &path_text) {
+                    let seq_fb = GetClipboardSequenceNumber();
+                    thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
+                    let fb_ok = is_same_target_window(target_hwnd)
+                        && crate::hook::input_generation() == expected_input_gen
+                        && JOB_SEQ.load(Ordering::Acquire) == seq_id
+                        && GetClipboardSequenceNumber() == seq_fb;
+                    if fb_ok && send_ctrl_v() {
+                        crate::suggest::show_translate_pill(
+                            &format!("Pasted file path ({})", format_line_count(lines)),
+                            target_hwnd,
+                            last_click,
+                            None,
+                            1600,
+                        );
+                    }
+                    if let Some(snap) = snapshot {
+                        if fb_ok {
+                            finish_clipboard_restore(queue, owner_hwnd, seq_id, seq_fb, 0, &snap);
+                        } else {
+                            restore_clipboard_snapshot(owner_hwnd, &snap, seq_fb);
+                        }
+                    }
+                    crate::paste_file::cleanup_pastes(retention_hours);
+                    return;
+                }
+            } else {
+                crate::suggest::show_translate_pill(
+                    "App didn't accept file paste",
+                    target_hwnd,
+                    last_click,
+                    None,
+                    1600,
+                );
+            }
+        }
+        if let Some(snap) = snapshot {
+            restore_clipboard_snapshot(owner_hwnd, &snap, expected_seq);
+        } else if open_clipboard_with_retry(owner_hwnd, 5) {
+            // Materialize unrendered CF_HDROP if we leave it on the clipboard.
+            if GetClipboardSequenceNumber() == expected_seq {
+                if let Some(hmem) = alloc_hglobal_bytes(&dropfiles_bytes) {
+                    if SetClipboardData(CF_HDROP, hmem).is_null() {
+                        GlobalFree(hmem);
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    crate::paste_file::cleanup_pastes(retention_hours);
 }
 
 #[cfg(windows)]

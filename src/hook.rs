@@ -1,4 +1,5 @@
 use crate::injector::{self, SELF_STAMP};
+use crate::paste_file;
 use crate::store::{compact_preview, AppState};
 use crate::suggest::{self, SuggestItem, SuggestRequest};
 use crate::translate::{self, ParsedShortcut};
@@ -27,6 +28,10 @@ struct HookSnapshot {
     voice_enabled: bool,
     voice_shortcut: Option<ParsedShortcut>,
     voice_trigger_mode: String,
+    paste_file_enabled: bool,
+    paste_file_shortcut: Option<ParsedShortcut>,
+    paste_file_fallback: String,
+    paste_file_retention_hours: u32,
     commands: Vec<HookCommand>,
 }
 
@@ -80,6 +85,10 @@ pub fn refresh_hook_snapshot(state: &AppState) {
         voice_enabled: state.settings.voice_enabled,
         voice_shortcut: voice::parse_voice_shortcut(&state.settings.voice_shortcut),
         voice_trigger_mode: state.settings.voice_trigger_mode.clone(),
+        paste_file_enabled: state.settings.paste_file_enabled,
+        paste_file_shortcut: paste_file::parse_shortcut(&state.settings.paste_file_shortcut),
+        paste_file_fallback: state.settings.paste_file_fallback.clone(),
+        paste_file_retention_hours: state.settings.paste_file_retention_hours,
         commands,
     });
 
@@ -347,6 +356,40 @@ fn run_windows_ear_loop() {
                         send_alt_menu_mask();
                     }
                     translate::trigger_translate_selection(cur_hwnd, t.last_click, gen, false);
+                    return true;
+                }
+            }
+        }
+        if snap.paste_file_enabled {
+            if let Some(ParsedShortcut::Chord {
+                ctrl: c,
+                alt: a,
+                shift: s,
+                win: w,
+                vk: target_vk,
+            }) = snap.paste_file_shortcut
+            {
+                if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                    let gen = gen_if_known
+                        .unwrap_or_else(|| INPUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1);
+                    reset_word(t);
+                    t.prev_was_word_char = false;
+                    if is_mouse {
+                        t.swallowed_mouse_vk = Some(vk);
+                    } else {
+                        t.swallowed_vk = Some(vk);
+                    }
+                    if alt {
+                        send_alt_menu_mask();
+                    }
+                    injector::paste_as_file(
+                        cur_hwnd,
+                        t.last_click,
+                        gen,
+                        snap.restore_clipboard,
+                        &snap.paste_file_fallback,
+                        snap.paste_file_retention_hours,
+                    );
                     return true;
                 }
             }

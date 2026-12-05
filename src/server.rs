@@ -647,7 +647,28 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         }
         if let Some(ts) = body.get("translateShortcut").and_then(|v| v.as_str()) {
             match crate::translate::normalize_shortcut(ts) {
-                Some(norm) => s.settings.translate_shortcut = norm,
+                Some(norm) => {
+                    if let Some(owner) = shortcut_conflict(
+                        &norm,
+                        &[
+                            (&s.settings.voice_shortcut, "Voice Dictation"),
+                            (&s.settings.paste_file_shortcut, "Paste as File"),
+                        ],
+                    ) {
+                        let _ = send_json(
+                            req,
+                            422,
+                            &origin,
+                            Some(json!({
+                                "code": "E_VALIDATION",
+                                "field": "translateShortcut",
+                                "message": format!("Shortcut is already used by {}.", owner)
+                            })),
+                        );
+                        return;
+                    }
+                    s.settings.translate_shortcut = norm;
+                }
                 None => {
                     let _ = send_json(
                         req,
@@ -694,7 +715,28 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         }
         if let Some(vs) = body.get("voiceShortcut").and_then(|v| v.as_str()) {
             match crate::voice::normalize_voice_shortcut(vs) {
-                Some(norm) => s.settings.voice_shortcut = norm,
+                Some(norm) => {
+                    if let Some(owner) = shortcut_conflict(
+                        &norm,
+                        &[
+                            (&s.settings.translate_shortcut, "Instant Translation"),
+                            (&s.settings.paste_file_shortcut, "Paste as File"),
+                        ],
+                    ) {
+                        let _ = send_json(
+                            req,
+                            422,
+                            &origin,
+                            Some(json!({
+                                "code": "E_VALIDATION",
+                                "field": "voiceShortcut",
+                                "message": format!("Shortcut is already used by {}.", owner)
+                            })),
+                        );
+                        return;
+                    }
+                    s.settings.voice_shortcut = norm;
+                }
                 None => {
                     let _ = send_json(
                         req,
@@ -800,6 +842,59 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         }
         if let Some(pad) = body.get("voiceTailPadMs").and_then(|v| v.as_u64()) {
             s.settings.voice_tail_pad_ms = (pad as u32).min(crate::voice::MAX_TAIL_PAD_MS);
+        }
+        if let Some(pe) = body.get("pasteFileEnabled").and_then(|v| v.as_bool()) {
+            s.settings.paste_file_enabled = pe;
+        }
+        if let Some(ps) = body.get("pasteFileShortcut").and_then(|v| v.as_str()) {
+            match crate::paste_file::normalize_shortcut(ps) {
+                Some(norm) => {
+                    if let Some(owner) = shortcut_conflict(
+                        &norm,
+                        &[
+                            (&s.settings.translate_shortcut, "Instant Translation"),
+                            (&s.settings.voice_shortcut, "Voice Dictation"),
+                        ],
+                    ) {
+                        let _ = send_json(
+                            req,
+                            422,
+                            &origin,
+                            Some(json!({
+                                "code": "E_VALIDATION",
+                                "field": "pasteFileShortcut",
+                                "message": format!("Shortcut is already used by {}.", owner)
+                            })),
+                        );
+                        return;
+                    }
+                    s.settings.paste_file_shortcut = norm;
+                }
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "pasteFileShortcut",
+                            "message": "Choose a safe chord or function key (e.g. Alt+Shift+V, Ctrl+Shift+V, or F10)."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(pfb) = body.get("pasteFileFallback").and_then(|v| v.as_str()) {
+            if crate::paste_file::is_valid_fallback(pfb) {
+                s.settings.paste_file_fallback = pfb.to_string();
+            }
+        }
+        if let Some(hours) = body.get("pasteFileRetentionHours").and_then(|v| v.as_u64()) {
+            s.settings.paste_file_retention_hours = (hours as u32).clamp(
+                crate::paste_file::MIN_RETENTION_HOURS,
+                crate::paste_file::MAX_RETENTION_HOURS,
+            );
         }
 
         s.save_settings();
@@ -1011,6 +1106,13 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
     }
 
     let _ = send_json(req, 404, &origin, Some(json!({ "code": "E_NOT_FOUND" })));
+}
+
+fn shortcut_conflict<'a>(candidate: &str, others: &[(&str, &'a str)]) -> Option<&'a str> {
+    others
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(candidate))
+        .map(|(_, owner)| *owner)
 }
 
 fn handle_ws_upgrade(req: Request, query: &str, state: Arc<Mutex<AppState>>, ws_hub: WsHub) {

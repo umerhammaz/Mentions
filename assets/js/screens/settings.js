@@ -24,6 +24,14 @@ const VOICE_SHORTCUT_PRESETS = [
   { id: "Mouse4", label: "Mouse 4 (Back)" },
   { id: "Mouse5", label: "Mouse 5 (Forward)" },
 ];
+const PASTE_FILE_SHORTCUT_PRESETS = [
+  { id: "Alt+Shift+V", label: "Alt + Shift + V" },
+  { id: "Ctrl+Shift+V", label: "Ctrl + Shift + V" },
+  { id: "Alt+V", label: "Alt + V" },
+  { id: "F10", label: "F10" },
+  { id: "Mouse4", label: "Mouse 4 (Back)" },
+  { id: "Mouse5", label: "Mouse 5 (Forward)" },
+];
 const VOICE_MODEL_PRESETS = [
   { id: "gemini-4-live", label: "gemini-4-live (Recommended)" },
   { id: "gemini-3.8-live", label: "gemini-3.8-live" },
@@ -179,6 +187,10 @@ const screen = {
         voiceShowFeedback: true,
         voiceApiKeySet: false,
         ...VOICE_ADVANCED_DEFAULTS,
+        pasteFileEnabled: true,
+        pasteFileShortcut: "Alt+Shift+V",
+        pasteFileFallback: "atpath",
+        pasteFileRetentionHours: 24,
       };
     }
 
@@ -379,6 +391,8 @@ const screen = {
     let stopRecordShortcut = () => {};
     let isRecordingVoiceShortcut = false;
     let stopRecordVoiceShortcut = () => {};
+    let isRecordingPasteFileShortcut = false;
+    let stopRecordPasteFileShortcut = () => {};
 
     card("translation", "Instant Translation", (status) => {
       const currentShortcut = settings.translateShortcut || "Ctrl+Alt+T";
@@ -462,6 +476,7 @@ const screen = {
 
       function startRecordShortcut() {
         stopRecordVoiceShortcut();
+        stopRecordPasteFileShortcut();
         isRecordingShortcut = true;
         recordBtn.textContent = "Press keys or Mouse 3/4/5...";
         shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro (map button 6+ to F13–F24). Esc cancels.";
@@ -650,6 +665,7 @@ const screen = {
             return;
           }
           stopRecordShortcut();
+          stopRecordPasteFileShortcut();
           startRecordVoiceShortcut();
         },
       }, "Record shortcut");
@@ -1222,6 +1238,191 @@ const screen = {
       ];
     });
 
+    card("paste-file", "Paste as File", (status) => {
+      const currentShortcut = settings.pasteFileShortcut || "Alt+Shift+V";
+      const pasteShortcutHintText = (sc) => {
+        if (sc === "Ctrl+Shift+V") return "Warning: replaces paste-as-plain-text in browsers and Markdown preview in VS Code.";
+        if (sc === "Alt+V") return "Warning: may override the View menu in classic apps like Notepad or Office.";
+        return "Copy large text, then press this shortcut to attach it as a .txt file.";
+      };
+      const shortcutBadge = h("span", { class: "code-token" }, formatShortcutLabel(currentShortcut));
+      const shortcutHint = h("span", { class: "t-caption" }, pasteShortcutHintText(currentShortcut));
+
+      const presetSelect = h("select", {
+        class: "input",
+        "aria-label": "Paste as File shortcut preset",
+        style: { width: "auto" },
+        onchange: async (e) => {
+          const val = e.target.value;
+          if (!val) return;
+          const res = await save({ pasteFileShortcut: val }, "paste-file", status);
+          if (res?.pasteFileShortcut) {
+            settings.pasteFileShortcut = res.pasteFileShortcut;
+            shortcutBadge.textContent = formatShortcutLabel(res.pasteFileShortcut);
+            shortcutHint.textContent = pasteShortcutHintText(res.pasteFileShortcut);
+          } else {
+            presetSelect.value = PASTE_FILE_SHORTCUT_PRESETS.some((p) => p.id === settings.pasteFileShortcut)
+              ? settings.pasteFileShortcut
+              : "";
+          }
+        },
+      },
+        h("option", { value: "", selected: !PASTE_FILE_SHORTCUT_PRESETS.some((p) => p.id === currentShortcut) }, "Custom shortcut"),
+        ...PASTE_FILE_SHORTCUT_PRESETS.map((p) =>
+          h("option", { value: p.id, selected: p.id === currentShortcut }, p.label)
+        )
+      );
+
+      const recordBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: () => {
+          if (isRecordingPasteFileShortcut) {
+            stopRecordPasteFileShortcut();
+            return;
+          }
+          stopRecordShortcut();
+          stopRecordVoiceShortcut();
+          startRecordPasteFileShortcut();
+        },
+      }, "Record shortcut");
+
+      async function applyRecordedPasteFileShortcut(value) {
+        stopRecordPasteFileShortcut();
+        const res = await save({ pasteFileShortcut: value }, "paste-file", status);
+        if (res?.pasteFileShortcut) {
+          settings.pasteFileShortcut = res.pasteFileShortcut;
+          shortcutBadge.textContent = formatShortcutLabel(res.pasteFileShortcut);
+          presetSelect.value = PASTE_FILE_SHORTCUT_PRESETS.some((p) => p.id === res.pasteFileShortcut)
+            ? res.pasteFileShortcut
+            : "";
+          shortcutHint.textContent = pasteShortcutHintText(res.pasteFileShortcut);
+        }
+      }
+
+      const onRecordPasteKeydown = async (e) => {
+        if (!isRecordingPasteFileShortcut) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          stopRecordPasteFileShortcut();
+          return;
+        }
+        if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+        const parsed = keyEventToShortcut(e);
+        if (!parsed) {
+          shortcutHint.textContent = "Use keys with Ctrl/Alt, F1–F24, or Mouse 3/4/5.";
+          return;
+        }
+        if (parsed.error) {
+          shortcutHint.textContent = parsed.error;
+          return;
+        }
+        await applyRecordedPasteFileShortcut(parsed.value);
+      };
+
+      const onRecordPasteMousedown = async (e) => {
+        if (!isRecordingPasteFileShortcut) return;
+        const parsed = mouseEventToShortcut(e);
+        if (!parsed) return;
+        e.preventDefault();
+        e.stopPropagation();
+        blockAuxMouseNav();
+        await applyRecordedPasteFileShortcut(parsed.value);
+      };
+
+      function startRecordPasteFileShortcut() {
+        isRecordingPasteFileShortcut = true;
+        recordBtn.textContent = "Press keys or Mouse 3/4/5...";
+        shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro. Esc cancels.";
+        request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
+        window.addEventListener("keydown", onRecordPasteKeydown, true);
+        window.addEventListener("mousedown", onRecordPasteMousedown, true);
+      }
+
+      stopRecordPasteFileShortcut = () => {
+        if (!isRecordingPasteFileShortcut) return;
+        isRecordingPasteFileShortcut = false;
+        recordBtn.textContent = "Record shortcut";
+        window.removeEventListener("keydown", onRecordPasteKeydown, true);
+        window.removeEventListener("mousedown", onRecordPasteMousedown, true);
+        request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+      };
+
+      const retentionInput = h("input", {
+        class: "input settings__port-input",
+        type: "number",
+        min: "1",
+        max: "168",
+        value: String(settings.pasteFileRetentionHours ?? 24),
+        "aria-label": "Keep paste files for hours",
+        onchange: async () => {
+          const val = Math.min(168, Math.max(1, Math.round(Number(retentionInput.value) || 24)));
+          retentionInput.value = String(val);
+          settings.pasteFileRetentionHours = val;
+          await save({ pasteFileRetentionHours: val }, "paste-file", status);
+        },
+      });
+
+      return [
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Paste clipboard text as a .txt file"),
+            h("span", { class: "t-caption" }, "Saves large text locally and attaches it via Ctrl+V instead of pasting inline. Password clips pass through untouched.")
+          ),
+          toggleSwitch(settings.pasteFileEnabled !== false, (checked) => {
+            settings.pasteFileEnabled = checked;
+            save({ pasteFileEnabled: checked }, "paste-file", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Shortcut"),
+            shortcutHint
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
+            shortcutBadge,
+            presetSelect,
+            recordBtn
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "When app doesn't accept files"),
+            h("span", { class: "t-caption" }, "Pastes the saved file path in terminals (like Claude Code) and classic editors.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Paste as File fallback" },
+            ...[
+              { id: "atpath", label: "@Path" },
+              { id: "path", label: "Path" },
+              { id: "none", label: "Off" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "pasteFileFallback",
+                  value: opt.id,
+                  checked: (settings.pasteFileFallback || "atpath") === opt.id,
+                  onchange: () => {
+                    settings.pasteFileFallback = opt.id;
+                    save({ pasteFileFallback: opt.id }, "paste-file", status);
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Keep temp files (hours)"),
+            h("span", { class: "t-caption" }, "Auto-cleaned from %LOCALAPPDATA%\\Mentions\\pastes (200 MB cap).")
+          ),
+          retentionInput
+        )
+      ];
+    });
+
     card("startup", "Startup & Privacy", (status) => [
       h("div", { class: "settings__row" },
         h("div", { class: "settings__row-text" },
@@ -1307,7 +1508,7 @@ const screen = {
     ]);
 
     const leftIds = ["expansion", "translation", "startup", "data"];
-    const rightIds = ["voice", "connection", "pairing", "diagnostics"];
+    const rightIds = ["voice", "paste-file", "connection", "pairing", "diagnostics"];
     const pick = (ids) => ids.map((id) => cards.get(id)).filter(Boolean);
 
     container.replaceChildren(
@@ -1445,6 +1646,7 @@ const screen = {
       unmount() {
         stopRecordShortcut();
         stopRecordVoiceShortcut();
+        stopRecordPasteFileShortcut();
       },
     };
   },

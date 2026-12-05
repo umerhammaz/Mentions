@@ -20,6 +20,10 @@ let state = {
   translateTargetLang: "en",
   translateMode: "smart",
   translateShowFeedback: true,
+  pasteFileEnabled: true,
+  pasteFileShortcut: "Alt+Shift+V",
+  pasteFileFallback: "atpath",
+  pasteFileRetentionHours: 24,
 };
 
 let commands = [
