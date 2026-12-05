@@ -36,20 +36,23 @@ pub fn is_valid_fallback(mode: &str) -> bool {
     matches!(mode, "atpath" | "path" | "none")
 }
 
-pub fn pastes_dir() -> PathBuf {
+pub(crate) fn app_local_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local).join("Mentions").join("pastes")
+        PathBuf::from(local).join("Mentions")
     } else if let Ok(home) = std::env::var("USERPROFILE") {
         PathBuf::from(home)
             .join("AppData")
             .join("Local")
             .join("Mentions")
-            .join("pastes")
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join("mentions-pastes")
+            .join("mentions-local")
     }
+}
+
+pub fn pastes_dir() -> PathBuf {
+    app_local_dir().join("pastes")
 }
 
 pub fn count_lines(text: &str) -> usize {
@@ -197,7 +200,7 @@ pub fn cleanup_pastes_in(dir: &Path, retention_hours: u32) -> usize {
     removed
 }
 
-fn ensure_safe_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_safe_dir(dir: &Path) -> Result<(), String> {
     if let Some(parent) = dir.parent() {
         if let Ok(meta) = fs::symlink_metadata(parent) {
             if is_reparse_or_symlink(&meta) || !meta.is_dir() {
@@ -224,7 +227,7 @@ fn ensure_safe_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

@@ -1,6 +1,6 @@
 [package]
 name = "mentions-daemon"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 description = "Local background daemon for Mentions text expansion"
 
@@ -40,6 +40,10 @@ features = [
   "Foundation",
   "Foundation_Collections",
   "Media_Control",
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
 ]
 
 [target.'cfg(windows)'.build-dependencies]

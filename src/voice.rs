@@ -61,9 +61,19 @@ const MAX_SEGMENTS: usize = 15;
 #[cfg(windows)]
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(windows)]
-const MEDIA_PAUSE_TIMEOUT_MS: u64 = 350;
+const MEDIA_PAUSE_TIMEOUT_MS: u64 = 450;
 #[cfg(windows)]
-const MEDIA_FADE_SETTLE_MS: u64 = 60;
+const AUDIO_PEAK_THRESHOLD: f32 = 0.0005;
+#[cfg(windows)]
+const WM_APPCOMMAND: u32 = 0x0319;
+#[cfg(windows)]
+const APPCOMMAND_MEDIA_PLAY_PAUSE: usize = 14;
+#[cfg(windows)]
+const APPCOMMAND_MEDIA_PLAY: usize = 46;
+#[cfg(windows)]
+const APPCOMMAND_MEDIA_PAUSE: usize = 47;
+#[cfg(windows)]
+const APP_CMD_TIMEOUT_MS: u32 = 120;
 #[cfg(windows)]
 const CONNECT_TIMEOUT_MS: i32 = 4_000;
 #[cfg(windows)]
@@ -139,6 +149,22 @@ pub fn start_voice_engine(state: Arc<Mutex<AppState>>) {
             });
             pair
         });
+    }
+}
+
+pub fn recover_muted_sessions() {
+    #[cfg(windows)]
+    {
+        let ids = read_muted_journal();
+        if ids.is_empty() {
+            return;
+        }
+        unsafe {
+            use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            let _ = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+            unmute_wasapi_sessions(&ids);
+        }
+        clear_muted_journal();
     }
 }
 
@@ -390,6 +416,317 @@ fn media_channel() -> &'static mpsc::Sender<MediaCmd> {
 }
 
 #[cfg(windows)]
+struct AppCmdPaused {
+    hwnd: isize,
+    pid: u32,
+    used_toggle: bool,
+}
+
+#[cfg(windows)]
+fn muted_journal_path() -> std::path::PathBuf {
+    crate::paste_file::app_local_dir().join("muted-sessions.txt")
+}
+
+#[cfg(windows)]
+fn write_muted_journal(ids: &[String]) {
+    let dir = crate::paste_file::app_local_dir();
+    if crate::paste_file::ensure_safe_dir(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("muted-sessions.txt");
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if crate::paste_file::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return;
+        }
+    }
+    let _ = std::fs::write(&path, ids.join("\n"));
+}
+
+#[cfg(windows)]
+fn read_muted_journal() -> Vec<String> {
+    let path = muted_journal_path();
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if crate::paste_file::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[cfg(windows)]
+fn clear_muted_journal() {
+    let path = muted_journal_path();
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !crate::paste_file::is_reparse_or_symlink(&meta) && meta.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn for_each_wasapi_session<F>(mut f: F)
+where
+    F: FnMut(
+        u32,
+        String,
+        &windows::Win32::Media::Audio::ISimpleAudioVolume,
+        &windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation,
+    ),
+{
+    use windows::core::Interface;
+    use windows::Win32::Foundation::S_OK;
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{
+        eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    else {
+        return;
+    };
+    let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        return;
+    };
+    let dev_count = devices.GetCount().unwrap_or(0);
+    let self_pid = std::process::id();
+
+    for d in 0..dev_count {
+        let Ok(dev) = devices.Item(d) else {
+            continue;
+        };
+        let Ok(mgr): windows::core::Result<IAudioSessionManager2> = dev.Activate(CLSCTX_ALL, None)
+        else {
+            continue;
+        };
+        let Ok(sessions) = mgr.GetSessionEnumerator() else {
+            continue;
+        };
+        let count = sessions.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctl) = sessions.GetSession(i) else {
+                continue;
+            };
+            if ctl.GetState().ok() != Some(AudioSessionStateActive) {
+                continue;
+            }
+            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            if ctl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            let Ok(meter) = ctl.cast::<IAudioMeterInformation>() else {
+                continue;
+            };
+            let instance_id = match ctl2.GetSessionInstanceIdentifier() {
+                Ok(pw) => {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+                    s
+                }
+                Err(_) => String::new(),
+            };
+            f(pid, instance_id, &vol, &meter);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn sample_audible_pids(samples: usize, gap_ms: u64) -> Vec<u32> {
+    let mut peaks: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+    for s in 0..samples {
+        if s > 0 {
+            thread::sleep(Duration::from_millis(gap_ms));
+        }
+        for_each_wasapi_session(|pid, _, vol, meter| {
+            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(true);
+            let level = vol.GetMasterVolume().unwrap_or(0.0);
+            if muted || level <= 0.0 {
+                return;
+            }
+            let peak = meter.GetPeakValue().unwrap_or(0.0);
+            let entry = peaks.entry(pid).or_insert(0.0);
+            if peak > *entry {
+                *entry = peak;
+            }
+        });
+    }
+    peaks
+        .into_iter()
+        .filter(|&(_, p)| p > AUDIO_PEAK_THRESHOLD)
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+#[cfg(windows)]
+unsafe fn mute_wasapi_pids(target_pids: &[u32]) -> Vec<String> {
+    use windows::Win32::Foundation::BOOL;
+
+    let mut muted_ids: Vec<String> = Vec::new();
+    for_each_wasapi_session(|pid, instance_id, vol, _| {
+        if !target_pids.contains(&pid) || instance_id.is_empty() {
+            return;
+        }
+        let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(true);
+        if !already_muted && vol.SetMute(BOOL(1), std::ptr::null()).is_ok() {
+            if !muted_ids.contains(&instance_id) {
+                muted_ids.push(instance_id);
+            }
+        }
+    });
+    muted_ids
+}
+
+#[cfg(windows)]
+unsafe fn unmute_wasapi_sessions(target_ids: &[String]) {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Media::Audio::{
+        eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    else {
+        return;
+    };
+    let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        return;
+    };
+    let dev_count = devices.GetCount().unwrap_or(0);
+    for d in 0..dev_count {
+        let Ok(dev) = devices.Item(d) else {
+            continue;
+        };
+        let Ok(mgr): windows::core::Result<IAudioSessionManager2> = dev.Activate(CLSCTX_ALL, None)
+        else {
+            continue;
+        };
+        let Ok(sessions) = mgr.GetSessionEnumerator() else {
+            continue;
+        };
+        let count = sessions.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctl) = sessions.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let instance_id = match ctl2.GetSessionInstanceIdentifier() {
+                Ok(pw) => {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+                    s
+                }
+                Err(_) => continue,
+            };
+            if !target_ids.iter().any(|id| id == &instance_id) {
+                continue;
+            }
+            if let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() {
+                if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                    let _ = vol.SetMute(BOOL(0), std::ptr::null());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn find_primary_window_for_pid(target_pid: u32) -> Option<isize> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
+    };
+
+    struct SearchCtx {
+        pid: u32,
+        visible: Option<isize>,
+        hidden: Option<isize>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        if !GetWindow(hwnd, GW_OWNER).is_null() {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid {
+            return 1;
+        }
+        if IsWindowVisible(hwnd) != 0 {
+            ctx.visible = Some(hwnd as isize);
+            return 0;
+        }
+        if ctx.hidden.is_none() {
+            ctx.hidden = Some(hwnd as isize);
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        pid: target_pid,
+        visible: None,
+        hidden: None,
+    };
+    EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as LPARAM);
+    ctx.visible.or(ctx.hidden)
+}
+
+#[cfg(windows)]
+unsafe fn send_app_command(hwnd: isize, app_cmd: usize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    };
+
+    let mut result: usize = 0;
+    SendMessageTimeoutW(
+        hwnd as HWND,
+        WM_APPCOMMAND,
+        hwnd as usize,
+        (app_cmd << 16) as isize,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        APP_CMD_TIMEOUT_MS,
+        &mut result,
+    ) != 0
+}
+
+#[cfg(windows)]
+unsafe fn window_belongs_to_pid(hwnd: isize, expected_pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+
+    if hwnd == 0 || IsWindow(hwnd as HWND) == 0 {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+    pid == expected_pid
+}
+
+#[cfg(windows)]
 fn run_media_worker(rx: mpsc::Receiver<MediaCmd>) {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
@@ -402,15 +739,19 @@ fn run_media_worker(rx: mpsc::Receiver<MediaCmd>) {
         let _ = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
     }
 
-    let mut paused: Vec<GlobalSystemMediaTransportControlsSession> = Vec::new();
+    let mut gsmtc_paused: Vec<(GlobalSystemMediaTransportControlsSession, bool)> = Vec::new();
+    let mut app_cmd_paused: Vec<AppCmdPaused> = Vec::new();
+    let mut muted_ids: Vec<String> = Vec::new();
+
     while let Ok(cmd) = rx.recv() {
         match cmd {
             MediaCmd::Pause(reply) => {
-                if !paused.is_empty() {
+                if !gsmtc_paused.is_empty() || !app_cmd_paused.is_empty() || !muted_ids.is_empty() {
                     let _ = reply.send(false);
                     continue;
                 }
-                let mut paused_any = false;
+
+                // Tier 1: Windows GSMTC (browsers, Spotify, Apple Music, Media Player).
                 if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
                     if let Ok(manager) = op.get() {
                         if let Ok(sessions) = manager.GetSessions() {
@@ -422,40 +763,150 @@ fn run_media_worker(rx: mpsc::Receiver<MediaCmd>) {
                                 let Ok(info) = session.GetPlaybackInfo() else {
                                     continue;
                                 };
-                                let is_playing = info.PlaybackStatus().ok()
-                                    == Some(
+                                if info.PlaybackStatus().ok()
+                                    != Some(
                                         GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
-                                    );
-                                let can_pause = info
-                                    .Controls()
-                                    .and_then(|c| c.IsPauseEnabled())
-                                    .unwrap_or(false);
-                                if is_playing
-                                    && can_pause
+                                    )
+                                {
+                                    continue;
+                                }
+                                let Ok(controls) = info.Controls() else {
+                                    continue;
+                                };
+                                if controls.IsPauseEnabled().unwrap_or(false)
                                     && session
                                         .TryPauseAsync()
                                         .and_then(|p| p.get())
                                         .unwrap_or(false)
                                 {
-                                    paused.push(session);
-                                    paused_any = true;
+                                    gsmtc_paused.push((session, false));
+                                } else if controls.IsPlayPauseToggleEnabled().unwrap_or(false)
+                                    && session
+                                        .TryTogglePlayPauseAsync()
+                                        .and_then(|p| p.get())
+                                        .unwrap_or(false)
+                                {
+                                    gsmtc_paused.push((session, true));
                                 }
                             }
                         }
                     }
                 }
+                if !gsmtc_paused.is_empty() {
+                    thread::sleep(Duration::from_millis(40));
+                }
+
+                // Tier 2 & 3: WASAPI peak-verified pause/mute for non-SMTC apps (VLC, MPC-HC, mpv, games).
+                unsafe {
+                    let mut remaining = sample_audible_pids(3, 15);
+                    if !remaining.is_empty() {
+                        let targets: Vec<(u32, isize)> = remaining
+                            .iter()
+                            .filter_map(|&pid| find_primary_window_for_pid(pid).map(|h| (pid, h)))
+                            .collect();
+
+                        // Pass 2A: idempotent APPCOMMAND_MEDIA_PAUSE.
+                        let mut sent_pause: Vec<(u32, isize)> = Vec::new();
+                        for &(pid, hwnd) in &targets {
+                            if send_app_command(hwnd, APPCOMMAND_MEDIA_PAUSE) {
+                                sent_pause.push((pid, hwnd));
+                            }
+                        }
+                        if !sent_pause.is_empty() {
+                            thread::sleep(Duration::from_millis(75));
+                            let still_audible = sample_audible_pids(2, 15);
+                            for &(pid, hwnd) in &sent_pause {
+                                if !still_audible.contains(&pid) {
+                                    app_cmd_paused.push(AppCmdPaused {
+                                        hwnd,
+                                        pid,
+                                        used_toggle: false,
+                                    });
+                                }
+                            }
+                            remaining = still_audible;
+                        }
+
+                        // Pass 2B: targeted APPCOMMAND_MEDIA_PLAY_PAUSE only for PIDs still proven audible.
+                        let mut sent_toggle: Vec<(u32, isize)> = Vec::new();
+                        for &(pid, hwnd) in &targets {
+                            if remaining.contains(&pid)
+                                && send_app_command(hwnd, APPCOMMAND_MEDIA_PLAY_PAUSE)
+                            {
+                                sent_toggle.push((pid, hwnd));
+                            }
+                        }
+                        if !sent_toggle.is_empty() {
+                            thread::sleep(Duration::from_millis(75));
+                            let still_audible = sample_audible_pids(2, 15);
+                            for &(pid, hwnd) in &sent_toggle {
+                                if !still_audible.contains(&pid) {
+                                    app_cmd_paused.push(AppCmdPaused {
+                                        hwnd,
+                                        pid,
+                                        used_toggle: true,
+                                    });
+                                }
+                            }
+                            remaining = still_audible;
+                        }
+
+                        // Tier 3: crash-safe per-session WASAPI mute for anything still making sound.
+                        if !remaining.is_empty() {
+                            muted_ids = mute_wasapi_pids(&remaining);
+                            if !muted_ids.is_empty() {
+                                write_muted_journal(&muted_ids);
+                            }
+                        }
+                    }
+                }
+
+                let paused_any = !gsmtc_paused.is_empty()
+                    || !app_cmd_paused.is_empty()
+                    || !muted_ids.is_empty();
                 let _ = reply.send(paused_any);
             }
             MediaCmd::Resume => {
-                for session in paused.drain(..) {
+                for (session, used_toggle) in gsmtc_paused.drain(..) {
                     let still_paused = session
                         .GetPlaybackInfo()
                         .and_then(|info| info.PlaybackStatus())
                         .ok()
                         == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused);
-                    if still_paused {
-                        let _ = session.TryPlayAsync().and_then(|p| p.get());
+                    if !still_paused {
+                        continue;
                     }
+                    let resumed = session.TryPlayAsync().and_then(|p| p.get()).unwrap_or(false);
+                    if !resumed && used_toggle {
+                        let _ = session.TryTogglePlayPauseAsync().and_then(|p| p.get());
+                    }
+                }
+
+                if !app_cmd_paused.is_empty() {
+                    unsafe {
+                        let currently_audible = sample_audible_pids(2, 15);
+                        for item in app_cmd_paused.drain(..) {
+                            if currently_audible.contains(&item.pid)
+                                || !window_belongs_to_pid(item.hwnd, item.pid)
+                            {
+                                continue;
+                            }
+                            let cmd = if item.used_toggle {
+                                APPCOMMAND_MEDIA_PLAY_PAUSE
+                            } else {
+                                APPCOMMAND_MEDIA_PLAY
+                            };
+                            let _ = send_app_command(item.hwnd, cmd);
+                        }
+                    }
+                }
+
+                if !muted_ids.is_empty() {
+                    let to_unmute: Vec<String> = muted_ids.drain(..).collect();
+                    unsafe {
+                        unmute_wasapi_sessions(&to_unmute);
+                    }
+                    clear_muted_journal();
                 }
             }
         }
@@ -486,12 +937,7 @@ impl MediaResumeGuard {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         let _ = media_channel().send(MediaCmd::Pause(tx));
-        if matches!(
-            rx.recv_timeout(Duration::from_millis(MEDIA_PAUSE_TIMEOUT_MS)),
-            Ok(true)
-        ) {
-            thread::sleep(Duration::from_millis(MEDIA_FADE_SETTLE_MS));
-        }
+        let _ = rx.recv_timeout(Duration::from_millis(MEDIA_PAUSE_TIMEOUT_MS));
         Self { active: true }
     }
 }

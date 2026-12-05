@@ -69,6 +69,7 @@ fn main() {
 
     thread::spawn(move || {
         paste_file::cleanup_pastes(paste_retention);
+        voice::recover_muted_sessions();
     });
     injector::init_injector_state(Arc::clone(&state));
     suggest::start_suggest_engine();
