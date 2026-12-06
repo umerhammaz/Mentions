@@ -1,6 +1,6 @@
 [package]
 name = "mentions-daemon"
-version = "0.1.14"
+version = "0.1.12"
 edition = "2021"
 description = "Local background daemon for Mentions text expansion"
 
