@@ -1,0 +1,87 @@
+{
+  "v": 2,
+  "id": "zc_mxb4mdqi_x6mp",
+  "sid": "s_mxb4mdqh_3efx",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796518317691,
+  "sha": "5b2f95821c2aaad40f57b19aed9acb794d232480",
+  "branch": "main",
+  "delivery": "restore",
+  "msgSubj": "Zerocommit.dev — Restore to 700061d",
+  "msgHash": "ee46aa6cbf4b6362",
+  "files": [
+    [
+      "build.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "Cargo.toml",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/hook.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/main.rs",
+      "m",
+      "man",
+      1,
+      0
+    ],
+    [
+      "src/sound.rs",
+      "d",
+      "man",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 5,
+    "add": 0,
+    "mod": 4,
+    "del": 1,
+    "src": {
+      "man": 5
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 0,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 4294,
+  "restore": {
+    "rid": "rst_mxb4mdmh_fdp3",
+    "fromSha": "0343daf42c0a73f1d0722825f5493e6738dd43e9",
+    "fromTree": "971441475f55bc6386e9626bc722c9863a8f534d",
+    "toSha": "700061dff1779e940ec5e6fec5921de56d69d68f",
+    "toTree": "f733f7231a74297c8e35c33727253682908a1d24",
+    "backup": "backup/main-20261206-005150-0343daf",
+    "isUndo": false,
+    "undoesId": ""
+  },
+  "hash": "8fd231cfd3ea066f"
+}
