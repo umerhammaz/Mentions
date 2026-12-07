@@ -2097,7 +2097,7 @@ unsafe fn read_prop_string(
     key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
 ) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::PropertiesSystem::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 
     unsafe {
         let pv = store.GetValue(key).ok()?;
@@ -2736,19 +2736,25 @@ fn run_audio_player(rx: mpsc::Receiver<AudioOutCmd>, session_id: u64) {
             }
         };
 
+        let mut should_stop = false;
         match rx.recv_timeout(timeout) {
             Ok(cmd) => {
                 if !handle_cmd(cmd) {
-                    break;
-                }
-                while let Ok(more) = rx.try_recv() {
-                    if !handle_cmd(more) {
-                        return;
+                    should_stop = true;
+                } else {
+                    while let Ok(more) = rx.try_recv() {
+                        if !handle_cmd(more) {
+                            should_stop = true;
+                            break;
+                        }
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => should_stop = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if should_stop {
+            break;
         }
 
         let prebuffer_bytes = ((active_rate as usize * 2) * TURN_PREBUFFER_MS) / 1000;
