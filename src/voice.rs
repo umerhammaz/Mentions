@@ -5,6 +5,8 @@ use crate::injector;
 #[cfg(windows)]
 use crate::server::base64_encode;
 #[cfg(windows)]
+use crate::sound::{self, Cue};
+#[cfg(windows)]
 use crate::store::compact_preview;
 #[cfg(windows)]
 use crate::suggest::{self, TranslatePopupAction};
@@ -998,6 +1000,7 @@ unsafe fn handle_voice_job(job: VoiceJob) {
     let expected_focus_hwnd = injector::focused_window_for(job.target_hwnd);
 
     if probe.is_password {
+        sound::play(Cue::Error);
         if cfg.show_feedback {
             suggest::show_translate_pill(
                 "Voice disabled in password fields",
@@ -1011,6 +1014,7 @@ unsafe fn handle_voice_job(job: VoiceJob) {
     }
 
     let Some(api_key) = store::load_gemini_api_key() else {
+        sound::play(Cue::Error);
         suggest::show_translate_pill(
             "Add Gemini API key in Settings",
             job.target_hwnd,
@@ -1050,6 +1054,7 @@ unsafe fn handle_voice_job(job: VoiceJob) {
         }
         Err(msg) => {
             abort_active_ws();
+            sound::play(Cue::Error);
             if msg.contains("429") || msg.contains("quota") || msg.contains("Rate") {
                 set_cooldown();
             }
@@ -1281,6 +1286,7 @@ unsafe fn capture_and_translate_segments(
     }
 
     RECORDING.store(true, Ordering::Release);
+    sound::play(Cue::VoiceStart);
 
     let wait_for_idle = cfg.thinking_level != "minimal";
     let (seg_tx, seg_rx) = mpsc::channel::<(usize, Result<(String, String), String>)>();
@@ -1353,7 +1359,9 @@ unsafe fn capture_and_translate_segments(
                 let chunk = buffers[next_buf_idx][..n].to_vec();
                 total_recorded_bytes += n;
 
-                let is_speech = pcm16_rms(&chunk) >= cfg.silence_rms as f32;
+                // Ignore RMS spike during our own start-cue playback so speakers don't false-trigger.
+                let is_speech = !(sound::is_cue_bleed_window() && !seg_any_speech)
+                    && pcm16_rms(&chunk) >= cfg.silence_rms as f32;
                 if is_speech {
                     total_silent_run = 0;
                     seg_silent_run = 0;
@@ -1462,6 +1470,7 @@ unsafe fn capture_and_translate_segments(
     }
 
     RECORDING.store(false, Ordering::Release);
+    sound::play(Cue::VoiceStop);
     waveInReset(hwi);
     for h in &mut headers {
         waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);

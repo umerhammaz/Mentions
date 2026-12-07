@@ -951,6 +951,37 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                 crate::live_chat::MAX_SCREEN_MAX_SEC,
             );
         }
+        if let Some(lv) = body.get("liveChatVoice").and_then(|v| v.as_str()) {
+            match crate::live_chat::normalize_voice_name(lv) {
+                Some(norm) => s.settings.live_chat_voice = norm,
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "liveChatVoice",
+                            "message": "Invalid voice name (use letters, digits, '-' or '_')."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(ss) = body.get("soundStyle").and_then(|v| v.as_str()) {
+            if crate::sound::is_valid_style(ss) {
+                s.settings.sound_style = ss.to_string();
+            }
+        }
+        if let Some(sv) = body.get("soundVolume").and_then(|v| v.as_u64()) {
+            s.settings.sound_volume = (sv as u32).min(100);
+        }
+        if let Some(sc) = body.get("soundScope").and_then(|v| v.as_str()) {
+            if crate::sound::is_valid_scope(sc) {
+                s.settings.sound_scope = sc.to_string();
+            }
+        }
         if let Some(pe) = body.get("pasteFileEnabled").and_then(|v| v.as_bool()) {
             s.settings.paste_file_enabled = pe;
         }
@@ -1009,6 +1040,11 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
 
         s.save_settings();
         crate::hook::refresh_hook_snapshot(&s);
+        crate::sound::refresh_sound_config(
+            &s.settings.sound_style,
+            s.settings.sound_volume,
+            &s.settings.sound_scope,
+        );
         let mut resp = serde_json::to_value(&s.settings).unwrap_or_else(|_| json!({}));
         if let Some(obj) = resp.as_object_mut() {
             obj.insert("restartRequired".to_string(), json!(restart_required));
@@ -1210,6 +1246,63 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                     status,
                     &origin,
                     Some(json!({ "code": "E_VOICE", "message": msg })),
+                );
+            }
+        }
+        return;
+    }
+
+    if path == "/api/sound/preview" && *req.method() == Method::Post {
+        let body = read_json_body(&mut req).unwrap_or_else(|| json!({}));
+        let cue_name = body
+            .get("cue")
+            .and_then(|v| v.as_str())
+            .unwrap_or("live_start");
+        let Some(cue) = crate::sound::parse_cue(cue_name) else {
+            let _ = send_json(
+                req,
+                422,
+                &origin,
+                Some(json!({ "code": "E_VALIDATION", "message": "Unknown sound cue." })),
+            );
+            return;
+        };
+        crate::sound::preview(cue);
+        let _ = send_json(req, 200, &origin, Some(json!({ "ok": true })));
+        return;
+    }
+
+    if path == "/api/live/voice-preview" && *req.method() == Method::Post {
+        let body = read_json_body(&mut req).unwrap_or_else(|| json!({}));
+        let requested_voice = body.get("voice").and_then(|v| v.as_str());
+        match crate::live_chat::preview_voice_sync(requested_voice) {
+            Ok((voice, cached)) => {
+                let _ = send_json(
+                    req,
+                    200,
+                    &origin,
+                    Some(json!({
+                        "ok": true,
+                        "voice": voice,
+                        "cached": cached,
+                    })),
+                );
+            }
+            Err(msg) => {
+                let status = if msg.starts_with("Wait") || msg.contains("Rate") {
+                    429
+                } else if msg.starts_with("End active") {
+                    409
+                } else if msg.starts_with("No Gemini") || msg.starts_with("Invalid") {
+                    422
+                } else {
+                    502
+                };
+                let _ = send_json(
+                    req,
+                    status,
+                    &origin,
+                    Some(json!({ "code": "E_LIVE_VOICE", "message": msg })),
                 );
             }
         }

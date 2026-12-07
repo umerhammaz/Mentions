@@ -48,6 +48,38 @@ const LIVE_CHAT_SCREEN_SHORTCUT_PRESETS = [
   { id: "Mouse4", label: "Mouse 4 (Back)" },
   { id: "Mouse5", label: "Mouse 5 (Forward)" },
 ];
+const LIVE_CHAT_VOICES = [
+  { id: "Puck", label: "Puck — Upbeat (Male · Default)" },
+  { id: "Zephyr", label: "Zephyr — Bright (Female)" },
+  { id: "Kore", label: "Kore — Firm (Female)" },
+  { id: "Aoede", label: "Aoede — Breezy (Female)" },
+  { id: "Charon", label: "Charon — Informative (Male)" },
+  { id: "Fenrir", label: "Fenrir — Excitable (Male)" },
+  { id: "Orus", label: "Orus — Firm (Male)" },
+  { id: "Leda", label: "Leda — Youthful (Female)" },
+  { id: "Achernar", label: "Achernar — Soft (Female)" },
+  { id: "Achird", label: "Achird — Friendly (Male)" },
+  { id: "Algenib", label: "Algenib — Gravelly (Male)" },
+  { id: "Algieba", label: "Algieba — Smooth (Male)" },
+  { id: "Alnilam", label: "Alnilam — Firm (Male)" },
+  { id: "Autonoe", label: "Autonoe — Bright (Female)" },
+  { id: "Callirrhoe", label: "Callirrhoe — Easy-going (Female)" },
+  { id: "Despina", label: "Despina — Smooth (Female)" },
+  { id: "Enceladus", label: "Enceladus — Breathy (Male)" },
+  { id: "Erinome", label: "Erinome — Clear (Female)" },
+  { id: "Gacrux", label: "Gacrux — Mature (Female)" },
+  { id: "Iapetus", label: "Iapetus — Clear (Male)" },
+  { id: "Laomedeia", label: "Laomedeia — Upbeat (Female)" },
+  { id: "Pulcherrima", label: "Pulcherrima — Forward (Female)" },
+  { id: "Rasalgethi", label: "Rasalgethi — Informative (Male)" },
+  { id: "Sadachbia", label: "Sadachbia — Lively (Male)" },
+  { id: "Sadaltager", label: "Sadaltager — Knowledgeable (Male)" },
+  { id: "Schedar", label: "Schedar — Even (Male)" },
+  { id: "Sulafat", label: "Sulafat — Warm (Female)" },
+  { id: "Umbriel", label: "Umbriel — Easy-going (Male)" },
+  { id: "Vindemiatrix", label: "Vindemiatrix — Gentle (Female)" },
+  { id: "Zubenelgenubi", label: "Zubenelgenubi — Casual (Male)" },
+];
 const VOICE_MODEL_PRESETS = [
   { id: "gemini-4-live", label: "gemini-4-live (Recommended)" },
   { id: "gemini-3.8-live", label: "gemini-3.8-live" },
@@ -218,6 +250,10 @@ const screen = {
         liveChatEchoSafe: true,
         liveChatPauseMedia: true,
         liveChatScreenMaxSec: 90,
+        liveChatVoice: "Puck",
+        soundStyle: "metallic",
+        soundVolume: 65,
+        soundScope: "voice_live",
         pasteFileEnabled: true,
         pasteFileShortcut: "Alt+Shift+V",
         pasteFileFallback: "atpath",
@@ -1421,6 +1457,80 @@ const screen = {
         );
       }
 
+      const curVoice = settings.liveChatVoice || "Puck";
+      const isPresetVoice = LIVE_CHAT_VOICES.some((v) => v.id === curVoice);
+      const voiceStatus = h(
+        "span",
+        { class: "t-caption", role: "status" },
+        "Applies on your next Live Talk call. Falls back to Puck if a custom voice is rejected."
+      );
+      const customVoiceInput = h("input", {
+        class: "input t-mono",
+        type: "text",
+        value: curVoice,
+        placeholder: "e.g. Puck or voice_...",
+        "aria-label": "Custom Gemini Live voice ID",
+        style: { width: "170px" },
+        hidden: isPresetVoice,
+        onchange: async () => {
+          const val = customVoiceInput.value.trim();
+          if (!val) return;
+          const res = await save({ liveChatVoice: val }, "live-chat", status);
+          if (res?.liveChatVoice) {
+            settings.liveChatVoice = res.liveChatVoice;
+            customVoiceInput.value = res.liveChatVoice;
+          }
+        },
+      });
+      const voiceSelect = h("select", {
+        class: "input",
+        "aria-label": "Gemini Live voice",
+        style: { width: "auto" },
+        onchange: async (e) => {
+          const val = e.target.value;
+          if (!val) {
+            customVoiceInput.hidden = false;
+            customVoiceInput.focus();
+            return;
+          }
+          customVoiceInput.hidden = true;
+          customVoiceInput.value = val;
+          settings.liveChatVoice = val;
+          await save({ liveChatVoice: val }, "live-chat", status);
+        },
+      },
+        ...LIVE_CHAT_VOICES.map((v) =>
+          h("option", { value: v.id, selected: v.id === curVoice }, v.label)
+        ),
+        h("option", { value: "", selected: !isPresetVoice }, "Custom voice ID")
+      );
+      const previewVoiceBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: async () => {
+          const selected = voiceSelect.value || customVoiceInput.value.trim() || settings.liveChatVoice || "Puck";
+          previewVoiceBtn.disabled = true;
+          previewVoiceBtn.textContent = "Playing...";
+          try {
+            const res = await request("/api/live/voice-preview", {
+              method: "POST",
+              timeout: 12000,
+              body: { voice: selected },
+            });
+            voiceStatus.textContent = res?.cached
+              ? `Playing ${res.voice} (cached).`
+              : `Playing ${res?.voice || selected}.`;
+          } catch (err) {
+            voiceStatus.textContent = err instanceof ApiError && err.message
+              ? err.message
+              : "Couldn't preview voice.";
+          } finally {
+            previewVoiceBtn.disabled = false;
+            previewVoiceBtn.textContent = "Preview voice";
+          }
+        },
+      }, "Preview voice");
+
       const maxSecInput = h("input", {
         class: "input settings__port-input",
         type: "number",
@@ -1468,6 +1578,17 @@ const screen = {
           registerStop: (fn) => { stopRecordLiveChatScreenShortcut = fn; },
           stopPeer: (keep) => stopRecordLiveChatShortcut(keep),
         }),
+        h("div", { class: "settings__row settings__row--stack" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Gemini voice"),
+            voiceStatus
+          ),
+          h("div", { class: "settings__field-row" },
+            voiceSelect,
+            customVoiceInput,
+            previewVoiceBtn
+          )
+        ),
         h("div", { class: "settings__row" },
           h("div", { class: "settings__row-text" },
             h("span", { class: "t-body" }, "Echo-safe speaker mode"),
@@ -1702,6 +1823,123 @@ const screen = {
       ];
     });
 
+    card("sounds", "Sound Cues", (status) => {
+      const triggerPreview = (cue) => {
+        request("/api/sound/preview", { method: "POST", body: { cue } }).catch(() => {});
+      };
+      const curVol = Number.isFinite(Number(settings.soundVolume))
+        ? Math.min(100, Math.max(0, Math.round(Number(settings.soundVolume))))
+        : 65;
+      const volLabel = h("span", { class: "code-token", style: { minWidth: "42px", textAlign: "right" } }, `${curVol}%`);
+      const volRange = h("input", {
+        type: "range",
+        min: "0",
+        max: "100",
+        step: "5",
+        value: String(curVol),
+        "aria-label": "Sound cue volume",
+        style: { width: "140px" },
+        onInput: () => {
+          volLabel.textContent = `${volRange.value}%`;
+        },
+        onchange: async () => {
+          const val = Math.min(100, Math.max(0, Math.round(Number(volRange.value) || 0)));
+          settings.soundVolume = val;
+          const res = await save({ soundVolume: val }, "sounds", status);
+          if (res && val > 0) triggerPreview("live_start");
+        },
+      });
+
+      return [
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Play procedural cues"),
+            h("span", { class: "t-caption" }, "Synthesized in memory with zero audio files. Keeps @typing quiet unless set to All actions.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Sound cue scope" },
+            ...[
+              { id: "voice_live", label: "Voice & Live" },
+              { id: "all", label: "All actions" },
+              { id: "off", label: "Off" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "soundScope",
+                  value: opt.id,
+                  checked: (settings.soundScope || "voice_live") === opt.id,
+                  onchange: async () => {
+                    settings.soundScope = opt.id;
+                    const res = await save({ soundScope: opt.id }, "sounds", status);
+                    if (res && opt.id !== "off") triggerPreview("live_start");
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Tone style"),
+            h("span", { class: "t-caption" }, "Choose the synthesized acoustic timbre for every cue.")
+          ),
+          h("div", { class: "segmented", role: "radiogroup", "aria-label": "Sound tone style" },
+            ...[
+              { id: "metallic", label: "Metallic" },
+              { id: "glass", label: "Soft Glass" },
+              { id: "minimal", label: "Minimal" },
+            ].map((opt) =>
+              h("label", null,
+                h("input", {
+                  type: "radio",
+                  name: "soundStyle",
+                  value: opt.id,
+                  checked: (settings.soundStyle || "metallic") === opt.id,
+                  onchange: async () => {
+                    settings.soundStyle = opt.id;
+                    const res = await save({ soundStyle: opt.id }, "sounds", status);
+                    if (res) triggerPreview("live_start");
+                  },
+                }),
+                h("span", null, opt.label)
+              )
+            )
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Volume"),
+            h("span", { class: "t-caption" }, "Peak-limited to prevent harsh speaker clicks.")
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } },
+            volRange,
+            volLabel
+          )
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Test cues"),
+            h("span", { class: "t-caption" }, "Preview distinct tones for start, screen share, actions, and errors.")
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap" } },
+            ...[
+              { cue: "live_start", label: "Live On" },
+              { cue: "screen_on", label: "Screen On" },
+              { cue: "action", label: "Action" },
+              { cue: "error", label: "Error" },
+            ].map((item) =>
+              h("button", {
+                class: "btn btn--sm",
+                type: "button",
+                onClick: () => triggerPreview(item.cue),
+              }, item.label)
+            )
+          )
+        ),
+      ];
+    });
+
     card("startup", "Startup & Privacy", (status) => [
       h("div", { class: "settings__row" },
         h("div", { class: "settings__row-text" },
@@ -1802,7 +2040,7 @@ const screen = {
       )
     ]);
 
-    const leftIds = ["expansion", "translation", "startup", "data"];
+    const leftIds = ["expansion", "translation", "sounds", "startup", "data"];
     const rightIds = ["voice", "live-chat", "paste-file", "connection", "pairing", "diagnostics"];
     const pick = (ids) => ids.map((id) => cards.get(id)).filter(Boolean);
 

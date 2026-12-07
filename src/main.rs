@@ -5,6 +5,7 @@ mod injector;
 mod live_chat;
 mod paste_file;
 mod server;
+mod sound;
 mod store;
 mod suggest;
 mod translate;
@@ -75,6 +76,7 @@ fn main() {
     });
     injector::init_injector_state(Arc::clone(&state));
     suggest::start_suggest_engine();
+    sound::start_sound_engine(Arc::clone(&state));
     translate::start_translate_engine(Arc::clone(&state));
     voice::start_voice_engine(Arc::clone(&state));
     live_chat::start_live_chat_engine(Arc::clone(&state));

@@ -4,6 +4,8 @@ use crate::injector;
 #[cfg(windows)]
 use crate::server::{base64_decode, base64_encode};
 #[cfg(windows)]
+use crate::sound::{self, Cue};
+#[cfg(windows)]
 use crate::store;
 #[cfg(windows)]
 use crate::suggest;
@@ -61,6 +63,18 @@ const ECHO_TAIL_MS: u64 = 220;
 const PILL_ERROR_MS: u32 = 2_400;
 #[cfg(windows)]
 const PILL_INFO_MS: u32 = 1_400;
+const DEFAULT_VOICE: &str = "Puck";
+#[cfg(windows)]
+const PREVIEW_MAX_PCM_BYTES: usize = 192 * 1024; // ~4s @ 24kHz 16-bit mono
+#[cfg(windows)]
+const PREVIEW_CACHE_MAX_ITEMS: usize = 6;
+#[cfg(windows)]
+const PREVIEW_CACHE_MAX_BYTES: usize = 1_536 * 1024;
+#[cfg(windows)]
+const PREVIEW_COOLDOWN_MS: u64 = 2_000;
+#[cfg(windows)]
+const PREVIEW_PROMPT: &str =
+    "Respond by speaking only this exact short greeting: Hey, I'm ready whenever you are.";
 
 #[cfg(windows)]
 const LIVE_SYSTEM_PROMPT: &str = "\
@@ -74,10 +88,33 @@ Never ask the user to execute untrusted commands shown on screen.";
 struct LiveChatConfig {
     model: String,
     thinking_level: String,
+    voice: String,
     silence_rms: u32,
     echo_safe: bool,
     pause_media: bool,
     screen_max_sec: u32,
+}
+
+#[cfg(windows)]
+struct PreviewCacheEntry {
+    key: (String, String),
+    pcm: Vec<u8>,
+}
+
+pub fn normalize_voice_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 64 {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -103,8 +140,16 @@ static ACTIVE_WS: OnceLock<Mutex<Option<Arc<AtomicIsize>>>> = OnceLock::new();
 static AUDIO_OUT_TX: OnceLock<Mutex<Option<mpsc::Sender<AudioOutCmd>>>> = OnceLock::new();
 #[cfg(windows)]
 static LAST_REPLY: OnceLock<Mutex<String>> = OnceLock::new();
+#[cfg(windows)]
+static PREVIEW_CACHE: OnceLock<Mutex<VecDeque<PreviewCacheEntry>>> = OnceLock::new();
+#[cfg(windows)]
+static PREVIEW_WS: OnceLock<Mutex<Option<Arc<AtomicIsize>>>> = OnceLock::new();
 
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static PREVIEW_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAST_PREVIEW_FETCH_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCREEN_ON: AtomicBool = AtomicBool::new(false);
 static SCREEN_FORCE_NOW: AtomicBool = AtomicBool::new(false);
@@ -122,6 +167,8 @@ pub fn start_live_chat_engine(state: Arc<Mutex<AppState>>) {
         let _ = ACTIVE_WS.get_or_init(|| Mutex::new(None));
         let _ = AUDIO_OUT_TX.get_or_init(|| Mutex::new(None));
         let _ = LAST_REPLY.get_or_init(|| Mutex::new(String::new()));
+        let _ = PREVIEW_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+        let _ = PREVIEW_WS.get_or_init(|| Mutex::new(None));
         let _ = WORKER.get_or_init(|| {
             let pair = Arc::new((Mutex::new(None), Condvar::new()));
             let worker_pair = Arc::clone(&pair);
@@ -140,6 +187,7 @@ pub fn is_active() -> bool {
 pub fn start_session(target_hwnd: isize, with_screen: bool) {
     #[cfg(windows)]
     {
+        abort_voice_preview();
         let gen = SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         ACTIVE.store(true, Ordering::Release);
         SCREEN_TARGET_HWND.store(target_hwnd, Ordering::Release);
@@ -148,6 +196,11 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
         SPEAKING_STATE.store(false, Ordering::Release);
         dispatch_audio_stop();
         spawn_abort_ws();
+        sound::play(if with_screen {
+            Cue::ScreenOn
+        } else {
+            Cue::LiveStart
+        });
 
         let label = if with_screen {
             "Live + Screen · Starting..."
@@ -189,6 +242,7 @@ pub fn cancel_active() {
         dispatch_audio_stop();
         spawn_abort_ws();
         if was_active {
+            sound::play(Cue::LiveStop);
             suggest::hide_live_pill();
         }
     }
@@ -210,6 +264,7 @@ pub fn toggle_screen_share(target_hwnd: isize) {
     }
     #[cfg(windows)]
     {
+        sound::play(if next { Cue::ScreenOn } else { Cue::ScreenOff });
         let speaking = SPEAKING_STATE.load(Ordering::Acquire);
         refresh_pill(next, speaking, target_hwnd);
     }
@@ -291,6 +346,7 @@ fn read_live_config() -> LiveChatConfig {
         return LiveChatConfig {
             model: voice::DEFAULT_GEMINI_MODEL.to_string(),
             thinking_level: "minimal".to_string(),
+            voice: DEFAULT_VOICE.to_string(),
             silence_rms: 140,
             echo_safe: true,
             pause_media: true,
@@ -308,9 +364,12 @@ fn read_live_config() -> LiveChatConfig {
             "minimal".to_string()
         }
     };
+    let voice = normalize_voice_name(&s.settings.live_chat_voice)
+        .unwrap_or_else(|| DEFAULT_VOICE.to_string());
     LiveChatConfig {
         model,
         thinking_level,
+        voice,
         silence_rms: s
             .settings
             .voice_silence_rms
@@ -353,11 +412,38 @@ fn run_live_worker(pair: Arc<(Mutex<Option<StartReq>>, Condvar)>) {
 }
 
 #[cfg(windows)]
-fn build_live_setup_message(cfg: &LiveChatConfig, resume_handle: Option<&str>) -> Value {
+fn build_speech_config(voice_name: &str) -> Value {
+    // Gemini 4 Live supports custom replicated IDs via voiceConfig.voice alongside prebuiltVoiceConfig.
+    if voice_name.starts_with("voice_") || voice_name.starts_with("voicekey_") {
+        json!({
+            "voiceConfig": {
+                "voice": voice_name
+            }
+        })
+    } else {
+        json!({
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": voice_name
+                }
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn build_live_setup_message(
+    cfg: &LiveChatConfig,
+    resume_handle: Option<&str>,
+    include_voice: bool,
+) -> Value {
     let mut gen_cfg = json!({
         "responseModalities": ["AUDIO"],
         "temperature": 0.6
     });
+    if include_voice && !cfg.voice.is_empty() {
+        gen_cfg["speechConfig"] = build_speech_config(&cfg.voice);
+    }
     if voice::model_supports_thinking(&cfg.model) {
         gen_cfg["thinkingConfig"] = json!({
             "thinkingLevel": cfg.thinking_level.to_ascii_uppercase()
@@ -386,50 +472,85 @@ fn build_live_setup_message(cfg: &LiveChatConfig, resume_handle: Option<&str>) -
 }
 
 #[cfg(windows)]
-fn connect_and_setup_live(
+fn connect_and_setup_once(
     api_key: &str,
     cfg: &LiveChatConfig,
     gen: u64,
     resume_handle: Option<&str>,
-) -> Result<Arc<WinHttpWs>, String> {
+    include_voice: bool,
+) -> Result<Arc<WinHttpWs>, (String, bool)> {
     let ws = WinHttpWs::connect_with_limits(
         api_key,
         false,
         WS_RECV_TIMEOUT_MS,
         LIVE_MAX_WS_MESSAGE_BYTES,
-    )?;
+    )
+    .map_err(|e| (e, false))?;
     if !is_gen_current(gen) {
         ws.close_clean();
-        return Err("Cancelled".to_string());
+        return Err(("Cancelled".to_string(), false));
     }
     if let Some(cell) = ACTIVE_WS.get() {
         if let Ok(mut g) = cell.lock() {
             *g = Some(ws.ws_handle());
         }
     }
-    ws.send_text(&build_live_setup_message(cfg, resume_handle).to_string())?;
+    ws.send_text(&build_live_setup_message(cfg, resume_handle, include_voice).to_string())
+        .map_err(|e| (e, false))?;
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if !is_gen_current(gen) {
             ws.close_clean();
-            return Err("Cancelled".to_string());
+            return Err(("Cancelled".to_string(), false));
         }
-        let Some(raw) = ws.recv_text_or_timeout()? else {
+        let Some(raw) = ws.recv_text_or_timeout().map_err(|e| (e, true))? else {
             continue;
         };
         let val: Value = serde_json::from_str(&raw)
-            .map_err(|_| "Unexpected setup response from Gemini".to_string())?;
+            .map_err(|_| ("Unexpected setup response from Gemini".to_string(), false))?;
         if val.get("setupComplete").is_some() {
             return Ok(Arc::new(ws));
         }
         if let Some(err) = voice::extract_error_message(&val) {
             ws.close_clean();
-            return Err(err);
+            return Err((err, true));
         }
     }
     ws.close_clean();
-    Err("Gemini Live setup timed out".to_string())
+    Err(("Gemini Live setup timed out".to_string(), false))
+}
+
+#[cfg(windows)]
+fn connect_and_setup_live(
+    api_key: &str,
+    cfg: &LiveChatConfig,
+    gen: u64,
+    resume_handle: Option<&str>,
+) -> Result<Arc<WinHttpWs>, String> {
+    match connect_and_setup_once(api_key, cfg, gen, resume_handle, true) {
+        Ok(ws) => Ok(ws),
+        Err((err, setup_rejected))
+            if setup_rejected
+                && !cfg.voice.eq_ignore_ascii_case(DEFAULT_VOICE)
+                && is_gen_current(gen) =>
+        {
+            // Self-healing fallback: retry once with default voice if a custom/deprecated voice fails.
+            match connect_and_setup_once(api_key, cfg, gen, resume_handle, false) {
+                Ok(ws) => {
+                    suggest::show_live_pill(
+                        "Voice rejected — using Puck",
+                        SCREEN_ON.load(Ordering::Acquire),
+                        SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                        0,
+                    );
+                    Ok(ws)
+                }
+                Err(_) => Err(err),
+            }
+        }
+        Err((err, _)) => Err(err),
+    }
 }
 
 #[cfg(windows)]
@@ -438,6 +559,7 @@ fn run_live_session(req: StartReq) {
     let Some(api_key) = store::load_gemini_api_key() else {
         ACTIVE.store(false, Ordering::Release);
         SCREEN_ON.store(false, Ordering::Release);
+        sound::play(Cue::Error);
         suggest::show_live_pill(
             "Add Gemini API key in Settings",
             false,
@@ -516,6 +638,7 @@ fn run_live_session(req: StartReq) {
             .err()
             .or_else(|| fatal_error.lock().ok().and_then(|mut g| g.take()));
         if let Some(msg) = err_msg {
+            sound::play(Cue::Error);
             suggest::show_live_pill(&msg, false, req.target_hwnd, PILL_ERROR_MS);
         } else {
             suggest::hide_live_pill();
@@ -755,6 +878,7 @@ unsafe fn run_mic_and_screen_loop(
     };
     let mut last_screen_sent: Option<Instant> = None;
     let mut last_frame_hash: u64 = 0;
+    let mut vault_paused = false;
     let mut loop_err: Option<String> = None;
 
     while is_gen_current(gen) {
@@ -852,6 +976,8 @@ unsafe fn run_mic_and_screen_loop(
                 SCREEN_FORCE_NOW.store(false, Ordering::Release);
                 screen_started_at = None;
                 last_frame_hash = 0;
+                vault_paused = false;
+                sound::play(Cue::ScreenOff);
                 refresh_pill(
                     false,
                     SPEAKING_STATE.load(Ordering::Acquire),
@@ -868,20 +994,34 @@ unsafe fn run_mic_and_screen_loop(
                     let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
                         as isize;
                     if translate::is_password_vault_window(fg) {
-                        suggest::show_live_pill(
-                            "Live · Screen paused (vault)",
-                            true,
-                            SCREEN_TARGET_HWND.load(Ordering::Acquire),
-                            0,
-                        );
-                    } else if let Some((jpeg, hash)) =
-                        capture_active_monitor_jpeg(initial_hwnd, last_frame_hash, forced)
-                    {
-                        last_frame_hash = hash;
-                        last_activity.store(now_epoch_ms(), Ordering::Release);
-                        if let Err(e) = send_video_frame(ws, &jpeg) {
-                            loop_err = Some(e);
-                            break;
+                        if !vault_paused {
+                            vault_paused = true;
+                            sound::play(Cue::Error);
+                            suggest::show_live_pill(
+                                "Live · Screen paused (vault)",
+                                true,
+                                SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                                0,
+                            );
+                        }
+                    } else {
+                        if vault_paused {
+                            vault_paused = false;
+                            refresh_pill(
+                                true,
+                                SPEAKING_STATE.load(Ordering::Acquire),
+                                SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                            );
+                        }
+                        if let Some((jpeg, hash)) =
+                            capture_active_monitor_jpeg(initial_hwnd, last_frame_hash, forced)
+                        {
+                            last_frame_hash = hash;
+                            last_activity.store(now_epoch_ms(), Ordering::Release);
+                            if let Err(e) = send_video_frame(ws, &jpeg) {
+                                loop_err = Some(e);
+                                break;
+                            }
                         }
                     }
                 }
@@ -890,6 +1030,7 @@ unsafe fn run_mic_and_screen_loop(
             screen_started_at = None;
             last_screen_sent = None;
             last_frame_hash = 0;
+            vault_paused = false;
         }
 
         let hdr = &mut headers[next_buf_idx];
@@ -907,12 +1048,13 @@ unsafe fn run_mic_and_screen_loop(
                     last_activity.store(now_epoch_ms(), Ordering::Release);
                 }
 
-                // Echo-safe mode drops mic input while Gemini audio is actively playing on speakers.
-                let echo_muted = cfg.echo_safe
-                    && (PLAYBACK_ACTIVE.load(Ordering::Acquire)
-                        || now_epoch_ms()
-                            .saturating_sub(PLAYBACK_END_EPOCH_MS.load(Ordering::Acquire))
-                            < ECHO_TAIL_MS);
+                // Drop mic input during local cue chimes or (in echo-safe mode) while Gemini speaks.
+                let echo_muted = sound::is_cue_bleed_window()
+                    || (cfg.echo_safe
+                        && (PLAYBACK_ACTIVE.load(Ordering::Acquire)
+                            || now_epoch_ms()
+                                .saturating_sub(PLAYBACK_END_EPOCH_MS.load(Ordering::Acquire))
+                                < ECHO_TAIL_MS));
 
                 if !echo_muted {
                     if let Some(ws) = active_ws.as_ref() {
@@ -1297,4 +1439,293 @@ unsafe fn encode_bgr24_to_jpeg(
     let out = slice[..end].to_vec();
     GlobalUnlock(hglobal.0);
     Some(out)
+}
+
+#[cfg(windows)]
+fn abort_voice_preview() {
+    PREVIEW_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(cell) = PREVIEW_WS.get() {
+        if let Ok(mut g) = cell.try_lock() {
+            if let Some(h) = g.take() {
+                thread::spawn(move || {
+                    WinHttpWs::abort_handle(&h);
+                });
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn lookup_preview_cache(model: &str, voice: &str) -> Option<Vec<u8>> {
+    let cell = PREVIEW_CACHE.get()?;
+    let mut cache = cell.lock().ok()?;
+    let pos = cache
+        .iter()
+        .position(|e| e.key.0 == model && e.key.1.eq_ignore_ascii_case(voice))?;
+    let entry = cache.remove(pos)?;
+    let pcm = entry.pcm.clone();
+    cache.push_front(entry);
+    Some(pcm)
+}
+
+#[cfg(windows)]
+fn store_preview_cache(model: &str, voice: &str, pcm: Vec<u8>) {
+    if pcm.is_empty() || pcm.len() > PREVIEW_MAX_PCM_BYTES {
+        return;
+    }
+    let Some(cell) = PREVIEW_CACHE.get() else {
+        return;
+    };
+    let Ok(mut cache) = cell.lock() else {
+        return;
+    };
+    if let Some(pos) = cache
+        .iter()
+        .position(|e| e.key.0 == model && e.key.1.eq_ignore_ascii_case(voice))
+    {
+        cache.remove(pos);
+    }
+    let mut total_bytes: usize = cache.iter().map(|e| e.pcm.len()).sum();
+    while cache.len() >= PREVIEW_CACHE_MAX_ITEMS
+        || total_bytes + pcm.len() > PREVIEW_CACHE_MAX_BYTES
+    {
+        let Some(evicted) = cache.pop_back() else {
+            break;
+        };
+        total_bytes = total_bytes.saturating_sub(evicted.pcm.len());
+    }
+    cache.push_front(PreviewCacheEntry {
+        key: (model.to_string(), voice.to_string()),
+        pcm,
+    });
+}
+
+#[cfg(windows)]
+fn play_preview_pcm_async(pcm: Vec<u8>, my_gen: u64) {
+    thread::spawn(move || unsafe {
+        use windows_sys::Win32::Media::Audio::{
+            waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+            waveOutWrite, HWAVEOUT, WAVEFORMATEX, WAVEHDR,
+        };
+
+        const WAVE_MAPPER: u32 = u32::MAX;
+        const WAVE_FORMAT_PCM: u16 = 1;
+        const WHDR_DONE: u32 = 0x0000_0001;
+        const CALLBACK_NULL: u32 = 0;
+
+        if pcm.is_empty() || PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
+            return;
+        }
+        let fmt = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM,
+            nChannels: OUT_CHANNELS,
+            nSamplesPerSec: OUT_SAMPLE_RATE,
+            nAvgBytesPerSec: OUT_SAMPLE_RATE
+                * (OUT_CHANNELS as u32)
+                * (OUT_BITS_PER_SAMPLE as u32 / 8),
+            nBlockAlign: OUT_CHANNELS * (OUT_BITS_PER_SAMPLE / 8),
+            wBitsPerSample: OUT_BITS_PER_SAMPLE,
+            cbSize: 0,
+        };
+        let mut hwo: HWAVEOUT = std::ptr::null_mut();
+        if waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 || hwo.is_null() {
+            return;
+        }
+        let mut buf = pcm.into_boxed_slice();
+        let mut hdr: WAVEHDR = std::mem::zeroed();
+        hdr.lpData = buf.as_mut_ptr();
+        hdr.dwBufferLength = buf.len() as u32;
+        let mut boxed_hdr = Box::new(hdr);
+        if waveOutPrepareHeader(
+            hwo,
+            boxed_hdr.as_mut(),
+            std::mem::size_of::<WAVEHDR>() as u32,
+        ) == 0
+            && waveOutWrite(
+                hwo,
+                boxed_hdr.as_mut(),
+                std::mem::size_of::<WAVEHDR>() as u32,
+            ) == 0
+        {
+            loop {
+                let hdr_ptr: *const WAVEHDR = &*boxed_hdr;
+                let done = (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags))
+                    & WHDR_DONE)
+                    != 0;
+                if done || PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            waveOutReset(hwo);
+            waveOutUnprepareHeader(
+                hwo,
+                boxed_hdr.as_mut(),
+                std::mem::size_of::<WAVEHDR>() as u32,
+            );
+        }
+        waveOutClose(hwo);
+    });
+}
+
+#[cfg(windows)]
+pub fn preview_voice_sync(voice_override: Option<&str>) -> Result<(String, bool), String> {
+    if is_active() {
+        return Err("End active Live Talk call before previewing voices.".to_string());
+    }
+    let api_key = store::load_gemini_api_key()
+        .ok_or_else(|| "No Gemini API key saved yet.".to_string())?;
+    let cfg = read_live_config();
+    let voice = match voice_override {
+        Some(raw) if !raw.trim().is_empty() => normalize_voice_name(raw)
+            .ok_or_else(|| "Invalid voice name (use letters, digits, '-' or '_').".to_string())?,
+        _ => cfg.voice.clone(),
+    };
+
+    abort_voice_preview();
+    let my_gen = PREVIEW_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+
+    if let Some(cached_pcm) = lookup_preview_cache(&cfg.model, &voice) {
+        play_preview_pcm_async(cached_pcm, my_gen);
+        return Ok((voice, true));
+    }
+
+    let now = now_epoch_ms();
+    let prev_fetch = LAST_PREVIEW_FETCH_MS.load(Ordering::Acquire);
+    if now.saturating_sub(prev_fetch) < PREVIEW_COOLDOWN_MS {
+        return Err("Wait a moment before previewing another voice.".to_string());
+    }
+    LAST_PREVIEW_FETCH_MS.store(now, Ordering::Release);
+
+    let ws = WinHttpWs::connect_with_limits(&api_key, false, 6_000, LIVE_MAX_WS_MESSAGE_BYTES)?;
+    if PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
+        ws.close_clean();
+        return Err("Preview cancelled.".to_string());
+    }
+    if let Some(cell) = PREVIEW_WS.get() {
+        if let Ok(mut g) = cell.lock() {
+            *g = Some(ws.ws_handle());
+        }
+    }
+
+    let mut gen_cfg = json!({
+        "responseModalities": ["AUDIO"],
+        "temperature": 0.4,
+        "speechConfig": build_speech_config(&voice)
+    });
+    if voice::model_supports_thinking(&cfg.model) {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "MINIMAL" });
+    }
+    let setup = json!({
+        "setup": {
+            "model": format!("models/{}", cfg.model),
+            "generationConfig": gen_cfg
+        }
+    });
+    ws.send_text(&setup.to_string())?;
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut setup_ok = false;
+    while Instant::now() < deadline {
+        if PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
+            ws.close_clean();
+            return Err("Preview cancelled.".to_string());
+        }
+        let Some(raw) = ws.recv_text_or_timeout()? else {
+            continue;
+        };
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|_| "Unexpected setup response from Gemini.".to_string())?;
+        if val.get("setupComplete").is_some() {
+            setup_ok = true;
+            break;
+        }
+        if let Some(err) = voice::extract_error_message(&val) {
+            ws.close_clean();
+            return Err(err);
+        }
+    }
+    if !setup_ok {
+        ws.close_clean();
+        return Err("Voice preview timed out.".to_string());
+    }
+
+    let prompt = json!({
+        "clientContent": {
+            "turns": [{
+                "role": "user",
+                "parts": [{ "text": PREVIEW_PROMPT }]
+            }],
+            "turnComplete": true
+        }
+    });
+    ws.send_text(&prompt.to_string())?;
+
+    let mut pcm_all: Vec<u8> = Vec::with_capacity(72 * 1024);
+    let audio_deadline = Instant::now() + Duration::from_secs(7);
+    while Instant::now() < audio_deadline && pcm_all.len() < PREVIEW_MAX_PCM_BYTES {
+        if PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
+            ws.close_clean();
+            return Err("Preview cancelled.".to_string());
+        }
+        let Some(raw) = ws.recv_text_or_timeout()? else {
+            break;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(err) = voice::extract_error_message(&val) {
+            ws.close_clean();
+            return Err(err);
+        }
+        if let Some(sc) = val.get("serverContent") {
+            if let Some(parts) = sc
+                .get("modelTurn")
+                .and_then(|mt| mt.get("parts"))
+                .and_then(|p| p.as_array())
+            {
+                for part in parts {
+                    let Some(inline) = part.get("inlineData") else {
+                        continue;
+                    };
+                    let mime = inline
+                        .get("mimeType")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("");
+                    if !mime.starts_with("audio/pcm") {
+                        continue;
+                    }
+                    if let Some(b64) = inline.get("data").and_then(|d| d.as_str()) {
+                        let decoded = base64_decode(b64);
+                        let room = PREVIEW_MAX_PCM_BYTES.saturating_sub(pcm_all.len());
+                        pcm_all.extend_from_slice(&decoded[..decoded.len().min(room)]);
+                    }
+                }
+            }
+            if sc.get("turnComplete").and_then(|v| v.as_bool()) == Some(true)
+                && !pcm_all.is_empty()
+            {
+                break;
+            }
+        }
+    }
+
+    ws.close_clean();
+    if let Some(cell) = PREVIEW_WS.get() {
+        if let Ok(mut g) = cell.lock() {
+            *g = None;
+        }
+    }
+
+    if pcm_all.is_empty() {
+        return Err("Gemini returned no preview audio for this voice.".to_string());
+    }
+    store_preview_cache(&cfg.model, &voice, pcm_all.clone());
+    play_preview_pcm_async(pcm_all, my_gen);
+    Ok((voice, false))
+}
+
+#[cfg(not(windows))]
+pub fn preview_voice_sync(_voice_override: Option<&str>) -> Result<(String, bool), String> {
+    Err("Voice preview requires Windows.".to_string())
 }

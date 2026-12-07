@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::sound::{self, Cue};
 use crate::store::AppState;
 #[cfg(windows)]
 use std::cell::RefCell;
@@ -560,6 +562,7 @@ unsafe fn run_worker(queue: Arc<(Mutex<VecDeque<WorkerJob>>, Condvar)>) {
                 if !send_ctrl_v() {
                     continue;
                 }
+                sound::play(Cue::ActionTick);
 
                 if let Some(snap) = snapshot {
                     finish_clipboard_restore(
@@ -1988,6 +1991,7 @@ unsafe fn handle_paste_as_file(
             && JOB_SEQ.load(Ordering::Acquire) == seq_id
             && GetClipboardSequenceNumber() == seq_after;
         if still_ok && send_shift_insert() {
+            sound::play(Cue::ActionTick);
             crate::suggest::show_translate_pill(
                 &format!("Pasted file path ({})", format_line_count(lines)),
                 target_hwnd,
@@ -2100,6 +2104,7 @@ unsafe fn handle_paste_as_file(
     });
 
     if accepted_or_unknown {
+        sound::play(Cue::ActionTick);
         crate::suggest::show_translate_pill(
             &format!("Pasted as file ({})", format_line_count(lines)),
             target_hwnd,

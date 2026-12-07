@@ -187,6 +187,14 @@ pub struct Settings {
     pub live_chat_pause_media: bool,
     #[serde(rename = "liveChatScreenMaxSec", default = "default_live_chat_screen_max_sec")]
     pub live_chat_screen_max_sec: u32,
+    #[serde(rename = "liveChatVoice", default = "default_live_chat_voice")]
+    pub live_chat_voice: String,
+    #[serde(rename = "soundStyle", default = "default_sound_style")]
+    pub sound_style: String,
+    #[serde(rename = "soundVolume", default = "default_sound_volume")]
+    pub sound_volume: u32,
+    #[serde(rename = "soundScope", default = "default_sound_scope")]
+    pub sound_scope: String,
     #[serde(rename = "pasteFileEnabled", default = "default_paste_file_enabled")]
     pub paste_file_enabled: bool,
     #[serde(rename = "pasteFileShortcut", default = "default_paste_file_shortcut")]
@@ -319,6 +327,22 @@ fn default_live_chat_screen_max_sec() -> u32 {
     90
 }
 
+fn default_live_chat_voice() -> String {
+    "Puck".to_string()
+}
+
+fn default_sound_style() -> String {
+    "metallic".to_string()
+}
+
+fn default_sound_volume() -> u32 {
+    65
+}
+
+fn default_sound_scope() -> String {
+    "voice_live".to_string()
+}
+
 fn default_paste_file_enabled() -> bool {
     true
 }
@@ -374,6 +398,10 @@ impl Default for Settings {
             live_chat_echo_safe: default_live_chat_echo_safe(),
             live_chat_pause_media: default_live_chat_pause_media(),
             live_chat_screen_max_sec: default_live_chat_screen_max_sec(),
+            live_chat_voice: default_live_chat_voice(),
+            sound_style: default_sound_style(),
+            sound_volume: default_sound_volume(),
+            sound_scope: default_sound_scope(),
             paste_file_enabled: default_paste_file_enabled(),
             paste_file_shortcut: default_paste_file_shortcut(),
             paste_file_fallback: default_paste_file_fallback(),

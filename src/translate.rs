@@ -1,5 +1,7 @@
 use crate::hook;
 use crate::injector::{self, ClipboardSnapshot};
+#[cfg(windows)]
+use crate::sound::{self, Cue};
 use crate::store::AppState;
 use crate::suggest::{self, TranslatePopupAction};
 use serde_json::{json, Value};
@@ -1051,6 +1053,7 @@ unsafe fn process_translate_job(job: TranslateJob) {
     }
 
     if is_password_vault_window(job.target_hwnd) {
+        sound::play(Cue::Error);
         if show_feedback {
             suggest::show_translate_pill(
                 "Translation blocked in password manager",
@@ -1066,6 +1069,7 @@ unsafe fn process_translate_job(job: TranslateJob) {
     let focus_hwnd = injector::focused_window_for(job.target_hwnd);
     let probe = suggest::probe_focused_selection(job.target_hwnd, job.last_click);
     if probe.is_password {
+        sound::play(Cue::Error);
         if show_feedback {
             suggest::show_translate_pill(
                 "Translation blocked in password field",
@@ -1179,6 +1183,9 @@ unsafe fn process_translate_job(job: TranslateJob) {
         Err(err_msg) => {
             suggest::hide_translate_overlay();
             restore_if_captured(original_snapshot, seq_after_copy);
+            if is_job_current(job.id) && err_msg != "Translation canceled" {
+                sound::play(Cue::Error);
+            }
             if show_feedback && is_job_current(job.id) && err_msg != "Translation canceled" {
                 suggest::show_translate_pill(
                     &err_msg,
@@ -1234,6 +1241,7 @@ unsafe fn process_translate_job(job: TranslateJob) {
     if use_popup {
         restore_if_captured(original_snapshot, seq_after_copy);
         let can_replace = !probe.is_read_only;
+        sound::play(Cue::ActionTick);
         suggest::show_translate_popup(
             &badge,
             &result.translated_text,
@@ -1267,7 +1275,10 @@ unsafe fn process_translate_job(job: TranslateJob) {
         seq_after_copy,
     );
 
-    if replaced && show_feedback && is_job_current(job.id) {
-        suggest::show_translate_pill(&badge, job.target_hwnd, job.last_click, probe.anchor, PILL_INFO_MS);
+    if replaced && is_job_current(job.id) {
+        sound::play(Cue::ActionTick);
+        if show_feedback {
+            suggest::show_translate_pill(&badge, job.target_hwnd, job.last_click, probe.anchor, PILL_INFO_MS);
+        }
     }
 }
