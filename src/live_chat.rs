@@ -482,7 +482,7 @@ unsafe extern "system" fn async_ws_callback(
     _hinternet: *mut core::ffi::c_void,
     dwcontext: usize,
     dwinternetstatus: u32,
-    lpvstatusinformation: *const core::ffi::c_void,
+    lpvstatusinformation: *mut core::ffi::c_void,
     _dwstatusinformationlength: u32,
 ) {
     use windows_sys::Win32::Networking::WinHttp::{
@@ -586,7 +586,10 @@ impl AsyncWinHttpWs {
             WinHttpSetOption, WinHttpSetStatusCallback, WinHttpWebSocketCompleteUpgrade,
             INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, WINHTTP_CALLBACK_STATUS_READ_COMPLETE,
+            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
+            WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE, WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE,
             WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_CONTEXT_VALUE,
             WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_QUERY_STATUS_CODE,
@@ -655,8 +658,14 @@ impl AsyncWinHttpWs {
             send_buf: UnsafeCell::new(Vec::new()),
         });
 
-        let cb_flags =
-            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+        let cb_flags = WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE
+            | WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+            | WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
+            | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
         let req_ctx = Arc::into_raw(Arc::clone(&state)) as usize;
         let setup_ok = unsafe {
@@ -789,7 +798,7 @@ impl AsyncWinHttpWs {
             WinHttpWebSocketSend, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
         };
 
-        let _guard = self.send_lock.lock().unwrap();
+        let _guard = self.state.send_lock.lock().unwrap();
         let raw = self.state.ws.load(Ordering::Acquire);
         if raw == 0 {
             return Err("WebSocket closed".to_string());
