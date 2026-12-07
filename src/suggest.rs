@@ -78,6 +78,8 @@ static CURRENT_WORD_ID: AtomicU64 = AtomicU64::new(0);
 static VISIBLE_WORD_ID: AtomicU64 = AtomicU64::new(0);
 static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRANSLATE_HWND: AtomicIsize = AtomicIsize::new(0);
+static LIVE_HWND: AtomicIsize = AtomicIsize::new(0);
+static LIVE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static TRANSLATE_POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
@@ -91,6 +93,10 @@ static TRANSLATE_ACTIVE: OnceLock<Mutex<Option<ActiveTranslateOverlay>>> = OnceL
 #[cfg(windows)]
 static TRANSLATE_DELAYED: OnceLock<Mutex<Option<(u64, isize, Option<(isize, i32, i32)>, Option<(i32, i32, i32)>)>>> =
     OnceLock::new();
+#[cfg(windows)]
+static LIVE_PENDING: OnceLock<Mutex<Option<Option<(String, bool, isize, u32)>>>> = OnceLock::new();
+#[cfg(windows)]
+static LIVE_ACTIVE: OnceLock<Mutex<Option<(String, bool)>>> = OnceLock::new();
 
 #[cfg(windows)]
 struct ActivePopupState {
@@ -109,7 +115,11 @@ const WM_APP_MOVE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1
 #[cfg(windows)]
 const WM_APP_TRANSLATE_SYNC: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 12;
 #[cfg(windows)]
+const WM_APP_LIVE_SYNC: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 13;
+#[cfg(windows)]
 const TIMER_TRANSLATE_AUTOHIDE: usize = 1;
+#[cfg(windows)]
+const TIMER_LIVE_AUTOHIDE: usize = 3;
 #[cfg(windows)]
 const TIMER_TRANSLATE_DELAY_LOAD: usize = 2;
 #[cfg(windows)]
@@ -134,6 +144,8 @@ pub fn start_suggest_engine() {
     let _ = TRANSLATE_PENDING.get_or_init(|| Mutex::new(None));
     let _ = TRANSLATE_ACTIVE.get_or_init(|| Mutex::new(None));
     let _ = TRANSLATE_DELAYED.get_or_init(|| Mutex::new(None));
+    let _ = LIVE_PENDING.get_or_init(|| Mutex::new(None));
+    let _ = LIVE_ACTIVE.get_or_init(|| Mutex::new(None));
     std::thread::spawn(|| unsafe {
         run_popup_loop();
     });
@@ -353,6 +365,55 @@ pub fn is_translate_popup_visible() -> bool {
 }
 
 #[cfg(windows)]
+pub fn show_live_pill(text: &str, screen_on: bool, target_hwnd: isize, auto_hide_ms: u32) {
+    let cell = LIVE_PENDING.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(Some((text.to_string(), screen_on, target_hwnd, auto_hide_ms)));
+    }
+    let hwnd = LIVE_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd as windows_sys::Win32::Foundation::HWND,
+                WM_APP_LIVE_SYNC,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn show_live_pill(_text: &str, _screen_on: bool, _target_hwnd: isize, _auto_hide_ms: u32) {}
+
+#[cfg(windows)]
+pub fn hide_live_pill() {
+    LIVE_VISIBLE.store(false, Ordering::Release);
+    let cell = LIVE_PENDING.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(None);
+    }
+    let hwnd = LIVE_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd as windows_sys::Win32::Foundation::HWND,
+                WM_APP_LIVE_SYNC,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn hide_live_pill() {
+    LIVE_VISIBLE.store(false, Ordering::Release);
+}
+
+#[cfg(windows)]
 pub fn handle_translate_popup_key(vk: u32) -> bool {
     if !is_translate_popup_visible() {
         return false;
@@ -409,9 +470,11 @@ pub fn is_cursor_inside_popup() -> bool {
 
     let popup = POPUP_HWND.load(Ordering::Acquire);
     let tr_popup = TRANSLATE_HWND.load(Ordering::Acquire);
+    let live_pill = LIVE_HWND.load(Ordering::Acquire);
     let suggest_open = popup != 0 && VISIBLE_WORD_ID.load(Ordering::Acquire) != 0;
     let translate_open = tr_popup != 0 && TRANSLATE_POPUP_VISIBLE.load(Ordering::Acquire);
-    if !suggest_open && !translate_open {
+    let live_open = live_pill != 0 && LIVE_VISIBLE.load(Ordering::Acquire);
+    if !suggest_open && !translate_open && !live_open {
         return false;
     }
     unsafe {
@@ -420,7 +483,9 @@ pub fn is_cursor_inside_popup() -> bool {
             return false;
         }
         let under = WindowFromPoint(pt) as isize;
-        (suggest_open && under == popup) || (translate_open && under == tr_popup)
+        (suggest_open && under == popup)
+            || (translate_open && under == tr_popup)
+            || (live_open && under == live_pill)
     }
 }
 
@@ -510,7 +575,8 @@ unsafe fn run_popup_loop() {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-        GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor,
+        GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, SelectObject,
+        SetBkMode, SetTextColor,
         CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT,
         DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
         FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -525,7 +591,8 @@ unsafe fn run_popup_loop() {
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer,
         RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST,
         MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND,
-        WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER,
+        WNDCLASSW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -1459,8 +1526,232 @@ unsafe fn run_popup_loop() {
         std::ptr::null(),
     );
 
+    unsafe extern "system" fn live_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_ERASEBKGND => 1,
+            WM_APP_LIVE_SYNC => {
+                handle_live_sync(hwnd);
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_LIVE_AUTOHIDE {
+                    KillTimer(hwnd, TIMER_LIVE_AUTOHIDE);
+                    LIVE_VISIBLE.store(false, Ordering::Release);
+                    if let Some(cell) = LIVE_ACTIVE.get() {
+                        if let Ok(mut g) = cell.lock() {
+                            *g = None;
+                        }
+                    }
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                crate::live_chat::copy_last_reply();
+                0
+            }
+            WM_RBUTTONDOWN => {
+                crate::live_chat::stop_session();
+                0
+            }
+            WM_PAINT => {
+                paint_live_pill(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe fn handle_live_sync(hwnd: HWND) {
+        let req = LIVE_PENDING
+            .get()
+            .and_then(|c| c.lock().ok().and_then(|mut g| g.take()));
+        let Some(req) = req else {
+            return;
+        };
+        KillTimer(hwnd, TIMER_LIVE_AUTOHIDE);
+        let Some((text, screen_on, target_hwnd, auto_hide_ms)) = req else {
+            LIVE_VISIBLE.store(false, Ordering::Release);
+            if let Some(cell) = LIVE_ACTIVE.get() {
+                if let Ok(mut g) = cell.lock() {
+                    *g = None;
+                }
+            }
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        };
+
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let height = (30 * dpi) / 96;
+        let est_w = (((text.chars().count() as i32) * 7 + 40) * dpi) / 96;
+        let width = est_w.clamp((130 * dpi) / 96, (340 * dpi) / 96);
+        let margin = (14 * dpi) / 96;
+
+        let mon = if target_hwnd != 0 {
+            MonitorFromWindow(target_hwnd as HWND, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let (x, y) = if GetMonitorInfoW(mon, &mut mi) != 0 {
+            (
+                (mi.rcWork.right - width - margin).max(mi.rcWork.left),
+                mi.rcWork.top + margin,
+            )
+        } else {
+            (margin, margin)
+        };
+
+        if let Some(cell) = LIVE_ACTIVE.get() {
+            if let Ok(mut g) = cell.lock() {
+                *g = Some((text, screen_on));
+            }
+        }
+        LIVE_VISIBLE.store(true, Ordering::Release);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        if auto_hide_ms > 0 {
+            SetTimer(hwnd, TIMER_LIVE_AUTOHIDE, auto_hide_ms, None);
+        }
+    }
+
+    unsafe fn paint_live_pill(hwnd: HWND) {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+        let snap = LIVE_ACTIVE
+            .get()
+            .and_then(|c| c.lock().ok().and_then(|g| g.clone()));
+        let Some((text, screen_on)) = snap else {
+            EndPaint(hwnd, &ps);
+            return;
+        };
+
+        let mut rc: RECT = std::mem::zeroed();
+        windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+
+        let mem_dc = CreateCompatibleDC(hdc);
+        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old_bmp = SelectObject(mem_dc, mem_bmp);
+
+        let bg_brush = CreateSolidBrush(0x001E_1F22);
+        let border_brush = CreateSolidBrush(if screen_on { 0x003B_8CF5 } else { 0x0041_4448 });
+        let dot_brush = CreateSolidBrush(if screen_on { 0x003B_8CF5 } else { 0x0066_D98A });
+        FillRect(mem_dc, &rc, bg_brush);
+
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let dot_size = (8 * dpi) / 96;
+        let pad_x = (10 * dpi) / 96;
+        let dot_rc = RECT {
+            left: pad_x,
+            top: (h - dot_size) / 2,
+            right: pad_x + dot_size,
+            bottom: (h + dot_size) / 2,
+        };
+        FillRect(mem_dc, &dot_rc, dot_brush);
+
+        let sans_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let font = CreateFontW(
+            -((12 * dpi) / 96),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32 | FF_DONTCARE as u32,
+            sans_name.as_ptr(),
+        );
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        let old_font = SelectObject(mem_dc, font);
+        SetTextColor(mem_dc, 0x00EC_F0F2);
+
+        let mut txt_rc = RECT {
+            left: dot_rc.right + (8 * dpi) / 96,
+            top: 0,
+            right: w - pad_x,
+            bottom: h,
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(
+            mem_dc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut txt_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        FrameRect(mem_dc, &rc, border_brush);
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+
+        SelectObject(mem_dc, old_font);
+        DeleteObject(font);
+        DeleteObject(bg_brush);
+        DeleteObject(border_brush);
+        DeleteObject(dot_brush);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+    }
+
+    let live_class: Vec<u16> = "MentionsLivePillClass\0".encode_utf16().collect();
+    let live_wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(live_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: live_class.as_ptr(),
+    };
+    RegisterClassW(&live_wc);
+
+    let live_hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        live_class.as_ptr(),
+        live_class.as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+
     POPUP_HWND.store(hwnd as isize, Ordering::Release);
     TRANSLATE_HWND.store(tr_hwnd as isize, Ordering::Release);
+    LIVE_HWND.store(live_hwnd as isize, Ordering::Release);
 
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -1470,6 +1761,7 @@ unsafe fn run_popup_loop() {
 
     POPUP_HWND.store(0, Ordering::Release);
     TRANSLATE_HWND.store(0, Ordering::Release);
+    LIVE_HWND.store(0, Ordering::Release);
     CoUninitialize();
 }
 

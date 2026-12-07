@@ -175,6 +175,18 @@ pub struct Settings {
     pub voice_tail_pad_ms: u32,
     #[serde(rename = "voicePauseMedia", default = "default_voice_pause_media")]
     pub voice_pause_media: bool,
+    #[serde(rename = "liveChatEnabled", default = "default_live_chat_enabled")]
+    pub live_chat_enabled: bool,
+    #[serde(rename = "liveChatShortcut", default = "default_live_chat_shortcut")]
+    pub live_chat_shortcut: String,
+    #[serde(rename = "liveChatScreenShortcut", default = "default_live_chat_screen_shortcut")]
+    pub live_chat_screen_shortcut: String,
+    #[serde(rename = "liveChatEchoSafe", default = "default_live_chat_echo_safe")]
+    pub live_chat_echo_safe: bool,
+    #[serde(rename = "liveChatPauseMedia", default = "default_live_chat_pause_media")]
+    pub live_chat_pause_media: bool,
+    #[serde(rename = "liveChatScreenMaxSec", default = "default_live_chat_screen_max_sec")]
+    pub live_chat_screen_max_sec: u32,
     #[serde(rename = "pasteFileEnabled", default = "default_paste_file_enabled")]
     pub paste_file_enabled: bool,
     #[serde(rename = "pasteFileShortcut", default = "default_paste_file_shortcut")]
@@ -277,6 +289,30 @@ fn default_voice_pause_media() -> bool {
     true
 }
 
+fn default_live_chat_enabled() -> bool {
+    true
+}
+
+fn default_live_chat_shortcut() -> String {
+    "Alt+B".to_string()
+}
+
+fn default_live_chat_screen_shortcut() -> String {
+    "Alt+Shift+S".to_string()
+}
+
+fn default_live_chat_echo_safe() -> bool {
+    true
+}
+
+fn default_live_chat_pause_media() -> bool {
+    true
+}
+
+fn default_live_chat_screen_max_sec() -> u32 {
+    90
+}
+
 fn default_paste_file_enabled() -> bool {
     true
 }
@@ -326,6 +362,12 @@ impl Default for Settings {
             voice_silence_rms: default_voice_silence_rms(),
             voice_tail_pad_ms: default_voice_tail_pad_ms(),
             voice_pause_media: default_voice_pause_media(),
+            live_chat_enabled: default_live_chat_enabled(),
+            live_chat_shortcut: default_live_chat_shortcut(),
+            live_chat_screen_shortcut: default_live_chat_screen_shortcut(),
+            live_chat_echo_safe: default_live_chat_echo_safe(),
+            live_chat_pause_media: default_live_chat_pause_media(),
+            live_chat_screen_max_sec: default_live_chat_screen_max_sec(),
             paste_file_enabled: default_paste_file_enabled(),
             paste_file_shortcut: default_paste_file_shortcut(),
             paste_file_fallback: default_paste_file_fallback(),

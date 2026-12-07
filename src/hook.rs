@@ -1,4 +1,5 @@
 use crate::injector::{self, SELF_STAMP};
+use crate::live_chat;
 use crate::paste_file;
 use crate::store::{compact_preview, AppState};
 use crate::suggest::{self, SuggestItem, SuggestRequest};
@@ -28,6 +29,9 @@ struct HookSnapshot {
     voice_enabled: bool,
     voice_shortcut: Option<ParsedShortcut>,
     voice_trigger_mode: String,
+    live_chat_enabled: bool,
+    live_chat_shortcut: Option<ParsedShortcut>,
+    live_chat_screen_shortcut: Option<ParsedShortcut>,
     paste_file_enabled: bool,
     paste_file_shortcut: Option<ParsedShortcut>,
     paste_file_fallback: String,
@@ -85,6 +89,11 @@ pub fn refresh_hook_snapshot(state: &AppState) {
         voice_enabled: state.settings.voice_enabled,
         voice_shortcut: voice::parse_voice_shortcut(&state.settings.voice_shortcut),
         voice_trigger_mode: state.settings.voice_trigger_mode.clone(),
+        live_chat_enabled: state.settings.live_chat_enabled,
+        live_chat_shortcut: voice::parse_voice_shortcut(&state.settings.live_chat_shortcut),
+        live_chat_screen_shortcut: voice::parse_voice_shortcut(
+            &state.settings.live_chat_screen_shortcut,
+        ),
         paste_file_enabled: state.settings.paste_file_enabled,
         paste_file_shortcut: paste_file::parse_shortcut(&state.settings.paste_file_shortcut),
         paste_file_fallback: state.settings.paste_file_fallback.clone(),
@@ -324,10 +333,79 @@ fn run_windows_ear_loop() {
                         t.voice_press_started = None;
                         voice::stop_recording(gen);
                     } else {
+                        live_chat::cancel_active();
                         t.voice_held_shortcut = Some(shortcut);
                         t.voice_press_started = Some(std::time::Instant::now());
                         t.voice_press_mode = snap.voice_trigger_mode.clone();
                         voice::start_recording(cur_hwnd, t.last_click, gen);
+                    }
+                    return true;
+                }
+            }
+        }
+        if snap.live_chat_enabled {
+            if let Some(ParsedShortcut::Chord {
+                ctrl: c,
+                alt: a,
+                shift: s,
+                win: w,
+                vk: target_vk,
+            }) = snap.live_chat_shortcut
+            {
+                if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                    if gen_if_known.is_none() {
+                        INPUT_GENERATION.fetch_add(1, Ordering::AcqRel);
+                    }
+                    reset_word(t);
+                    t.prev_was_word_char = false;
+                    if is_mouse {
+                        t.swallowed_mouse_vk = Some(vk);
+                    } else {
+                        t.swallowed_vk = Some(vk);
+                    }
+                    if alt {
+                        send_alt_menu_mask();
+                    }
+                    if live_chat::is_active() {
+                        live_chat::stop_session();
+                    } else {
+                        t.voice_held_shortcut = None;
+                        t.voice_press_started = None;
+                        voice::cancel_active();
+                        live_chat::start_session(cur_hwnd, false);
+                    }
+                    return true;
+                }
+            }
+            if let Some(ParsedShortcut::Chord {
+                ctrl: c,
+                alt: a,
+                shift: s,
+                win: w,
+                vk: target_vk,
+            }) = snap.live_chat_screen_shortcut
+            {
+                if vk == target_vk && ctrl == c && alt == a && shift == s && win == w {
+                    if gen_if_known.is_none() {
+                        INPUT_GENERATION.fetch_add(1, Ordering::AcqRel);
+                    }
+                    reset_word(t);
+                    t.prev_was_word_char = false;
+                    if is_mouse {
+                        t.swallowed_mouse_vk = Some(vk);
+                    } else {
+                        t.swallowed_vk = Some(vk);
+                    }
+                    if alt {
+                        send_alt_menu_mask();
+                    }
+                    if live_chat::is_active() {
+                        live_chat::toggle_screen_share(cur_hwnd);
+                    } else {
+                        t.voice_held_shortcut = None;
+                        t.voice_press_started = None;
+                        voice::cancel_active();
+                        live_chat::start_session(cur_hwnd, true);
                     }
                     return true;
                 }
@@ -482,6 +560,12 @@ fn run_windows_ear_loop() {
                     return true;
                 }
                 suggest::hide_translate_overlay();
+            }
+
+            if vk == 0x1B && live_chat::is_active() {
+                t.swallowed_vk = Some(vk);
+                live_chat::cancel_active();
+                return true;
             }
 
             if vk == 0x1B && voice::is_busy() {

@@ -10,6 +10,8 @@ use crate::store::compact_preview;
 use crate::suggest::{self, TranslatePopupAction};
 #[cfg(windows)]
 use serde_json::{json, Value};
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(windows)]
@@ -28,7 +30,7 @@ pub const MAX_SILENCE_RMS: u32 = 1_500;
 pub const MAX_TAIL_PAD_MS: u32 = 600;
 const MAX_CUSTOM_PROMPT_CHARS: usize = 2_000;
 #[cfg(windows)]
-const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
+pub(crate) const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
 
 #[cfg(windows)]
 const SAMPLE_RATE: u32 = 16_000;
@@ -922,13 +924,13 @@ fn has_queued_voice_job() -> bool {
 }
 
 #[cfg(windows)]
-struct MediaResumeGuard {
+pub(crate) struct MediaResumeGuard {
     active: bool,
 }
 
 #[cfg(windows)]
 impl MediaResumeGuard {
-    fn acquire(enabled: bool) -> Self {
+    pub(crate) fn acquire(enabled: bool) -> Self {
         if !enabled {
             if let Some(tx) = MEDIA_TX.get() {
                 let _ = tx.send(MediaCmd::Resume);
@@ -945,8 +947,8 @@ impl MediaResumeGuard {
 #[cfg(windows)]
 impl Drop for MediaResumeGuard {
     fn drop(&mut self) {
-        // Hand off paused sessions cleanly when a restarted job is already queued.
-        if self.active && !has_queued_voice_job() {
+        // Hand off paused sessions cleanly when another audio session is active or queued.
+        if self.active && !has_queued_voice_job() && !crate::live_chat::is_active() {
             if let Some(tx) = MEDIA_TX.get() {
                 let _ = tx.send(MediaCmd::Resume);
             }
@@ -1596,7 +1598,7 @@ fn flush_audio_chunks(ws: &mut WinHttpWs, pending: &mut Vec<Vec<u8>>) -> Result<
 }
 
 #[cfg(windows)]
-fn pcm16_rms(bytes: &[u8]) -> f32 {
+pub(crate) fn pcm16_rms(bytes: &[u8]) -> f32 {
     if bytes.len() < 2 {
         return 0.0;
     }
@@ -1634,7 +1636,7 @@ fn lang_display_name(code: &str) -> &str {
 }
 
 #[cfg(windows)]
-fn model_supports_thinking(model: &str) -> bool {
+pub(crate) fn model_supports_thinking(model: &str) -> bool {
     model.starts_with("gemini-4")
 }
 
@@ -1824,7 +1826,7 @@ fn read_live_translation(
 }
 
 #[cfg(windows)]
-fn extract_error_message(val: &Value) -> Option<String> {
+pub(crate) fn extract_error_message(val: &Value) -> Option<String> {
     let err = val.get("error")?;
     let msg = err
         .get("message")
@@ -1887,19 +1889,36 @@ fn format_output(fmt: &str, roman: &str, translated: &str) -> String {
 }
 
 #[cfg(windows)]
-struct WinHttpWs {
+pub(crate) struct WinHttpWs {
     session: *mut core::ffi::c_void,
     connect: *mut core::ffi::c_void,
-    ws: *mut core::ffi::c_void,
+    ws: Arc<AtomicIsize>,
     registered: bool,
+    max_msg_bytes: usize,
 }
 
 #[cfg(windows)]
 unsafe impl Send for WinHttpWs {}
+#[cfg(windows)]
+unsafe impl Sync for WinHttpWs {}
 
 #[cfg(windows)]
 impl WinHttpWs {
     fn connect(api_key: &str, register_active: bool) -> Result<Self, String> {
+        Self::connect_with_limits(
+            api_key,
+            register_active,
+            RECEIVE_TIMEOUT_MS,
+            MAX_WS_MESSAGE_BYTES,
+        )
+    }
+
+    pub(crate) fn connect_with_limits(
+        api_key: &str,
+        register_active: bool,
+        receive_timeout_ms: i32,
+        max_msg_bytes: usize,
+    ) -> Result<Self, String> {
         use windows_sys::Win32::Networking::WinHttp::{
             WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
             WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -1934,7 +1953,7 @@ impl WinHttpWs {
                 CONNECT_TIMEOUT_MS,
                 CONNECT_TIMEOUT_MS,
                 CONNECT_TIMEOUT_MS,
-                RECEIVE_TIMEOUT_MS,
+                receive_timeout_ms,
             );
 
             let connect = WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -2026,23 +2045,40 @@ impl WinHttpWs {
             Ok(Self {
                 session,
                 connect,
-                ws,
+                ws: Arc::new(AtomicIsize::new(ws as isize)),
                 registered: register_active,
+                max_msg_bytes,
             })
         }
     }
 
-    fn send_text(&mut self, text: &str) -> Result<(), String> {
+    pub(crate) fn ws_handle(&self) -> Arc<AtomicIsize> {
+        Arc::clone(&self.ws)
+    }
+
+    pub(crate) fn abort_handle(handle: &AtomicIsize) {
+        use windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle;
+
+        let target = handle.swap(0, Ordering::AcqRel);
+        if target != 0 {
+            unsafe {
+                WinHttpCloseHandle(target as *mut core::ffi::c_void);
+            }
+        }
+    }
+
+    pub(crate) fn send_text(&self, text: &str) -> Result<(), String> {
         use windows_sys::Win32::Networking::WinHttp::{
             WinHttpWebSocketSend, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
         };
 
-        if self.ws.is_null() {
+        let raw = self.ws.load(Ordering::Acquire);
+        if raw == 0 {
             return Err("WebSocket closed".to_string());
         }
         let rc = unsafe {
             WinHttpWebSocketSend(
-                self.ws,
+                raw as *mut core::ffi::c_void,
                 WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
                 text.as_ptr() as *const core::ffi::c_void,
                 text.len() as u32,
@@ -2055,7 +2091,14 @@ impl WinHttpWs {
         }
     }
 
-    fn recv_text(&mut self) -> Result<String, String> {
+    fn recv_text(&self) -> Result<String, String> {
+        match self.recv_text_or_timeout()? {
+            Some(msg) => Ok(msg),
+            None => Err("Connection timed out".to_string()),
+        }
+    }
+
+    pub(crate) fn recv_text_or_timeout(&self) -> Result<Option<String>, String> {
         use windows_sys::Win32::Networking::WinHttp::{
             WinHttpWebSocketReceive, WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE,
             WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
@@ -2063,7 +2106,10 @@ impl WinHttpWs {
             WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
         };
 
-        if self.ws.is_null() {
+        const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
+
+        let raw = self.ws.load(Ordering::Acquire);
+        if raw == 0 {
             return Err("WebSocket closed".to_string());
         }
 
@@ -2075,13 +2121,16 @@ impl WinHttpWs {
             let mut buf_type: i32 = 0;
             let rc = unsafe {
                 WinHttpWebSocketReceive(
-                    self.ws,
+                    raw as *mut core::ffi::c_void,
                     chunk.as_mut_ptr() as *mut core::ffi::c_void,
                     chunk.len() as u32,
                     &mut bytes_read,
                     &mut buf_type,
                 )
             };
+            if rc == ERROR_WINHTTP_TIMEOUT && msg.is_empty() {
+                return Ok(None);
+            }
             if rc != 0 {
                 return Err(format!("Connection closed ({})", rc));
             }
@@ -2089,7 +2138,7 @@ impl WinHttpWs {
                 return Err("Gemini closed the session".to_string());
             }
             let n = bytes_read as usize;
-            if msg.len() + n > MAX_WS_MESSAGE_BYTES {
+            if msg.len() + n > self.max_msg_bytes {
                 return Err("Gemini response too large".to_string());
             }
             msg.extend_from_slice(&chunk[..n]);
@@ -2099,6 +2148,7 @@ impl WinHttpWs {
                 || buf_type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
             {
                 return String::from_utf8(msg)
+                    .map(Some)
                     .map_err(|_| "Invalid UTF-8 frame from Gemini".to_string());
             }
             if buf_type != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE
@@ -2109,16 +2159,15 @@ impl WinHttpWs {
         }
     }
 
-    fn close_clean(&mut self) {
+    pub(crate) fn close_clean(&self) {
         use windows_sys::Win32::Networking::WinHttp::{
             WinHttpCloseHandle, WinHttpWebSocketClose, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
         };
 
-        if self.ws.is_null() {
+        let target = self.ws.swap(0, Ordering::AcqRel);
+        if target == 0 {
             return;
         }
-        let target = self.ws as isize;
-        self.ws = std::ptr::null_mut();
 
         let owned = if self.registered {
             ACTIVE_WS

@@ -26,6 +26,7 @@ const ID_COPY_PAIR: usize = 1007;
 const ID_TOGGLE_PAUSE: usize = 1003;
 const ID_TOGGLE_TRANSLATE: usize = 1010;
 const ID_TOGGLE_PASTE_FILE: usize = 1011;
+const ID_TOGGLE_LIVE_CHAT: usize = 1012;
 const ID_CHECK_UPDATE: usize = 1008;
 const ID_INSTALL_UPDATE: usize = 1009;
 const ID_RESTART: usize = 1006;
@@ -143,10 +144,12 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
                     ID_TOGGLE_PAUSE => toggle_pause(),
                     ID_TOGGLE_TRANSLATE => toggle_translate(),
                     ID_TOGGLE_PASTE_FILE => toggle_paste_file(),
+                    ID_TOGGLE_LIVE_CHAT => toggle_live_chat(),
                     ID_CHECK_UPDATE => crate::updater::trigger_check(false),
                     ID_INSTALL_UPDATE => crate::updater::trigger_install(),
                     ID_RESTART => crate::restart_daemon(),
                     ID_QUIT => {
+                        crate::live_chat::cancel_active();
                         if let Some(ctx) = TRAY_CTX.get() {
                             ctx.ws_hub.broadcast(&json!({ "type": "daemon.stopping" }));
                         }
@@ -173,6 +176,8 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
             paused,
             translate_enabled,
             translate_shortcut,
+            live_chat_enabled,
+            live_chat_shortcut,
             paste_file_enabled,
             paste_file_shortcut,
             code,
@@ -183,6 +188,8 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
                 s.settings.paused,
                 s.settings.translate_enabled,
                 s.settings.translate_shortcut.clone(),
+                s.settings.live_chat_enabled,
+                s.settings.live_chat_shortcut.clone(),
                 s.settings.paste_file_enabled,
                 s.settings.paste_file_shortcut.clone(),
                 c,
@@ -218,6 +225,15 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
                 .encode_utf16()
                 .collect()
         };
+        let live_chat_lbl: Vec<u16> = if live_chat_enabled {
+            format!("Disable Live Talk ({})\0", live_chat_shortcut)
+                .encode_utf16()
+                .collect()
+        } else {
+            format!("Enable Live Talk ({})\0", live_chat_shortcut)
+                .encode_utf16()
+                .collect()
+        };
         let paste_file_lbl: Vec<u16> = if paste_file_enabled {
             format!("Disable Paste as File ({})\0", paste_file_shortcut)
                 .encode_utf16()
@@ -248,6 +264,7 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
         AppendMenuW(menu, MF_STRING, ID_COPY_PAIR, copy_pair_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE_PAUSE, pause_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE_TRANSLATE, translate_lbl.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TOGGLE_LIVE_CHAT, live_chat_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TOGGLE_PASTE_FILE, paste_file_lbl.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_RESTART, restart_lbl.as_ptr());
@@ -364,8 +381,27 @@ pub fn run_tray_loop(state: Arc<Mutex<AppState>>, ws_hub: WsHub, updated_from: O
             crate::hook::refresh_hook_snapshot(&s);
             s.settings.paused
         };
+        if next {
+            crate::live_chat::cancel_active();
+        }
         ctx.ws_hub
             .broadcast(&json!({ "type": "hook.state", "paused": next }));
+    }
+
+    fn toggle_live_chat() {
+        let Some(ctx) = TRAY_CTX.get() else {
+            return;
+        };
+        let enabled = {
+            let mut s = ctx.state.lock().unwrap();
+            s.settings.live_chat_enabled = !s.settings.live_chat_enabled;
+            s.save_settings();
+            crate::hook::refresh_hook_snapshot(&s);
+            s.settings.live_chat_enabled
+        };
+        if !enabled {
+            crate::live_chat::cancel_active();
+        }
     }
 
     fn toggle_translate() {

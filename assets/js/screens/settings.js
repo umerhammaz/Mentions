@@ -32,6 +32,22 @@ const PASTE_FILE_SHORTCUT_PRESETS = [
   { id: "Mouse4", label: "Mouse 4 (Back)" },
   { id: "Mouse5", label: "Mouse 5 (Forward)" },
 ];
+const LIVE_CHAT_SHORTCUT_PRESETS = [
+  { id: "Alt+B", label: "Alt + B" },
+  { id: "Ctrl+Alt+B", label: "Ctrl + Alt + B" },
+  { id: "Alt+Shift+B", label: "Alt + Shift + B" },
+  { id: "F7", label: "F7" },
+  { id: "Mouse4", label: "Mouse 4 (Back)" },
+  { id: "Mouse5", label: "Mouse 5 (Forward)" },
+];
+const LIVE_CHAT_SCREEN_SHORTCUT_PRESETS = [
+  { id: "Alt+Shift+S", label: "Alt + Shift + S" },
+  { id: "Ctrl+Alt+S", label: "Ctrl + Alt + S" },
+  { id: "Alt+S", label: "Alt + S" },
+  { id: "F6", label: "F6" },
+  { id: "Mouse4", label: "Mouse 4 (Back)" },
+  { id: "Mouse5", label: "Mouse 5 (Forward)" },
+];
 const VOICE_MODEL_PRESETS = [
   { id: "gemini-4-live", label: "gemini-4-live (Recommended)" },
   { id: "gemini-3.8-live", label: "gemini-3.8-live" },
@@ -196,6 +212,12 @@ const screen = {
         voicePauseMedia: true,
         voiceApiKeySet: false,
         ...VOICE_ADVANCED_DEFAULTS,
+        liveChatEnabled: true,
+        liveChatShortcut: "Alt+B",
+        liveChatScreenShortcut: "Alt+Shift+S",
+        liveChatEchoSafe: true,
+        liveChatPauseMedia: true,
+        liveChatScreenMaxSec: 90,
         pasteFileEnabled: true,
         pasteFileShortcut: "Alt+Shift+V",
         pasteFileFallback: "atpath",
@@ -402,6 +424,8 @@ const screen = {
     let stopRecordVoiceShortcut = () => {};
     let isRecordingPasteFileShortcut = false;
     let stopRecordPasteFileShortcut = () => {};
+    let stopRecordLiveChatShortcut = () => {};
+    let stopRecordLiveChatScreenShortcut = () => {};
 
     card("translation", "Instant Translation", (status) => {
       const currentShortcut = settings.translateShortcut || "Ctrl+Alt+T";
@@ -486,6 +510,8 @@ const screen = {
       function startRecordShortcut() {
         stopRecordVoiceShortcut(true);
         stopRecordPasteFileShortcut(true);
+        stopRecordLiveChatShortcut(true);
+        stopRecordLiveChatScreenShortcut(true);
         isRecordingShortcut = true;
         recordBtn.textContent = "Press keys or Mouse 3/4/5...";
         shortcutHint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro (map button 6+ to F13–F24). Esc cancels.";
@@ -677,6 +703,8 @@ const screen = {
           }
           stopRecordShortcut(true);
           stopRecordPasteFileShortcut(true);
+          stopRecordLiveChatShortcut(true);
+          stopRecordLiveChatScreenShortcut(true);
           startRecordVoiceShortcut();
         },
       }, "Record shortcut");
@@ -1261,6 +1289,215 @@ const screen = {
       ];
     });
 
+    card("live-chat", "Live Talk & Screen (Gemini Live)", (status) => {
+      function buildShortcutRow({
+        field,
+        label,
+        defaultShortcut,
+        defaultHint,
+        presets,
+        ariaLabel,
+        registerStop,
+        stopPeer,
+      }) {
+        const current = settings[field] || defaultShortcut;
+        const badge = h("span", { class: "code-token" }, formatShortcutLabel(current));
+        const hint = h("span", { class: "t-caption" }, defaultHint);
+        const select = h("select", {
+          class: "input",
+          "aria-label": ariaLabel,
+          style: { width: "auto" },
+          onchange: async (e) => {
+            const val = e.target.value;
+            if (!val) return;
+            const res = await save({ [field]: val }, "live-chat", status);
+            if (res?.[field]) {
+              settings[field] = res[field];
+              badge.textContent = formatShortcutLabel(res[field]);
+            }
+          },
+        },
+          h("option", { value: "", selected: !presets.some((p) => p.id === current) }, "Custom shortcut"),
+          ...presets.map((p) => h("option", { value: p.id, selected: p.id === current }, p.label))
+        );
+
+        let recording = false;
+        const recordBtn = h("button", {
+          class: "btn btn--sm",
+          type: "button",
+          onClick: () => {
+            if (recording) {
+              stop();
+              return;
+            }
+            stopRecordShortcut(true);
+            stopRecordVoiceShortcut(true);
+            stopRecordPasteFileShortcut(true);
+            stopPeer(true);
+            start();
+          },
+        }, "Record shortcut");
+
+        async function applyRecorded(value) {
+          stop();
+          const res = await save({ [field]: value }, "live-chat", status);
+          if (res?.[field]) {
+            settings[field] = res[field];
+            badge.textContent = formatShortcutLabel(res[field]);
+            select.value = presets.some((p) => p.id === res[field]) ? res[field] : "";
+            hint.textContent = defaultHint;
+          }
+        }
+
+        const onKeydown = async (e) => {
+          if (!recording || e.repeat) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === "Escape") {
+            stop();
+            return;
+          }
+          if (isModifierKeyEvent(e)) return;
+          const parsed = keyEventToShortcut(e);
+          if (!parsed) {
+            hint.textContent = "Use keys with Ctrl/Alt, F1–F24, or Mouse 3/4/5.";
+            return;
+          }
+          if (parsed.error) {
+            hint.textContent = parsed.error;
+            return;
+          }
+          await applyRecorded(parsed.value);
+        };
+
+        const onMousedown = async (e) => {
+          if (!recording) return;
+          const parsed = mouseEventToShortcut(e);
+          if (!parsed) return;
+          e.preventDefault();
+          e.stopPropagation();
+          blockAuxMouseNav();
+          await applyRecorded(parsed.value);
+        };
+
+        const onBlur = () => stop();
+
+        function start() {
+          recording = true;
+          recordBtn.blur();
+          recordBtn.textContent = "Press keys or Mouse 3/4/5...";
+          hint.textContent = "Press keys, click Mouse 3/4/5, or trigger a mouse macro. Esc cancels.";
+          request("/api/translate/recording", { method: "POST", body: { active: true } }).catch(() => {});
+          window.addEventListener("keydown", onKeydown, true);
+          window.addEventListener("mousedown", onMousedown, true);
+          window.addEventListener("blur", onBlur);
+        }
+
+        function stop(keepDaemonRecording = false) {
+          if (!recording) return;
+          recording = false;
+          recordBtn.textContent = "Record shortcut";
+          hint.textContent = defaultHint;
+          window.removeEventListener("keydown", onKeydown, true);
+          window.removeEventListener("mousedown", onMousedown, true);
+          window.removeEventListener("blur", onBlur);
+          if (!keepDaemonRecording) {
+            request("/api/translate/recording", { method: "POST", body: { active: false } }).catch(() => {});
+          }
+        }
+
+        registerStop(stop);
+
+        return h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, label),
+            hint
+          ),
+          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
+            badge,
+            select,
+            recordBtn
+          )
+        );
+      }
+
+      const maxSecInput = h("input", {
+        class: "input settings__port-input",
+        type: "number",
+        min: "15",
+        max: "300",
+        step: "15",
+        value: String(settings.liveChatScreenMaxSec ?? 90),
+        "aria-label": "Screen-share timeout in seconds",
+        onchange: async () => {
+          const val = Math.min(300, Math.max(15, Math.round(Number(maxSecInput.value) || 90)));
+          maxSecInput.value = String(val);
+          settings.liveChatScreenMaxSec = val;
+          await save({ liveChatScreenMaxSec: val }, "live-chat", status);
+        },
+      });
+
+      return [
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Talk directly to Gemini Live"),
+            h("span", { class: "t-caption" }, "Reuses your saved Gemini API key and Live model. Read-only sandbox with instant start and kill.")
+          ),
+          toggleSwitch(settings.liveChatEnabled !== false, (checked) => {
+            settings.liveChatEnabled = checked;
+            save({ liveChatEnabled: checked }, "live-chat", status);
+          })
+        ),
+        buildShortcutRow({
+          field: "liveChatShortcut",
+          label: "Talk shortcut",
+          defaultShortcut: "Alt+B",
+          defaultHint: "Press once to start talking immediately; press again or Esc to stop instantly.",
+          presets: LIVE_CHAT_SHORTCUT_PRESETS,
+          ariaLabel: "Live Talk shortcut preset",
+          registerStop: (fn) => { stopRecordLiveChatShortcut = fn; },
+          stopPeer: (keep) => stopRecordLiveChatScreenShortcut(keep),
+        }),
+        buildShortcutRow({
+          field: "liveChatScreenShortcut",
+          label: "Screen-share shortcut",
+          defaultShortcut: "Alt+Shift+S",
+          defaultHint: "Toggles active-monitor sharing during a call (or starts Talk + Screen together when idle).",
+          presets: LIVE_CHAT_SCREEN_SHORTCUT_PRESETS,
+          ariaLabel: "Live Screen-share shortcut preset",
+          registerStop: (fn) => { stopRecordLiveChatScreenShortcut = fn; },
+          stopPeer: (keep) => stopRecordLiveChatShortcut(keep),
+        }),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Echo-safe speaker mode"),
+            h("span", { class: "t-caption" }, "Mutes mic while Gemini speaks to prevent speaker feedback loops. Turn off on headphones for barge-in.")
+          ),
+          toggleSwitch(settings.liveChatEchoSafe !== false, (checked) => {
+            settings.liveChatEchoSafe = checked;
+            save({ liveChatEchoSafe: checked }, "live-chat", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Pause background media during call"),
+            h("span", { class: "t-caption" }, "Pauses playing music or videos on start and resumes automatically when the call ends.")
+          ),
+          toggleSwitch(settings.liveChatPauseMedia !== false, (checked) => {
+            settings.liveChatPauseMedia = checked;
+            save({ liveChatPauseMedia: checked }, "live-chat", status);
+          })
+        ),
+        h("div", { class: "settings__row" },
+          h("div", { class: "settings__row-text" },
+            h("span", { class: "t-body" }, "Screen-share auto-off (seconds)"),
+            h("span", { class: "t-caption" }, "Stops screen frames automatically after this limit so Free-tier quota isn't left burning.")
+          ),
+          maxSecInput
+        ),
+      ];
+    });
+
     card("paste-file", "Paste as File", (status) => {
       const currentShortcut = settings.pasteFileShortcut || "Alt+Shift+V";
       const pasteShortcutHintText = (sc) => {
@@ -1311,6 +1548,8 @@ const screen = {
           }
           stopRecordShortcut(true);
           stopRecordVoiceShortcut(true);
+          stopRecordLiveChatShortcut(true);
+          stopRecordLiveChatScreenShortcut(true);
           startRecordPasteFileShortcut();
         },
       }, "Record shortcut");
@@ -1548,7 +1787,7 @@ const screen = {
     ]);
 
     const leftIds = ["expansion", "translation", "startup", "data"];
-    const rightIds = ["voice", "paste-file", "connection", "pairing", "diagnostics"];
+    const rightIds = ["voice", "live-chat", "paste-file", "connection", "pairing", "diagnostics"];
     const pick = (ids) => ids.map((id) => cards.get(id)).filter(Boolean);
 
     container.replaceChildren(
@@ -1687,6 +1926,8 @@ const screen = {
         stopRecordShortcut();
         stopRecordVoiceShortcut();
         stopRecordPasteFileShortcut();
+        stopRecordLiveChatShortcut();
+        stopRecordLiveChatScreenShortcut();
       },
     };
   },

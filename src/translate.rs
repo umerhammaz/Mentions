@@ -934,7 +934,7 @@ fn call_translate_api_once(
 }
 
 #[cfg(windows)]
-unsafe fn is_password_vault_window(target_hwnd: isize) -> bool {
+pub(crate) unsafe fn is_password_vault_window(target_hwnd: isize) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HWND};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,

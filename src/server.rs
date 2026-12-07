@@ -652,6 +652,8 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                         &norm,
                         &[
                             (&s.settings.voice_shortcut, "Voice Dictation"),
+                            (&s.settings.live_chat_shortcut, "Live Talk"),
+                            (&s.settings.live_chat_screen_shortcut, "Live Screen Share"),
                             (&s.settings.paste_file_shortcut, "Paste as File"),
                         ],
                     ) {
@@ -720,6 +722,8 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                         &norm,
                         &[
                             (&s.settings.translate_shortcut, "Instant Translation"),
+                            (&s.settings.live_chat_shortcut, "Live Talk"),
+                            (&s.settings.live_chat_screen_shortcut, "Live Screen Share"),
                             (&s.settings.paste_file_shortcut, "Paste as File"),
                         ],
                     ) {
@@ -846,6 +850,106 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         if let Some(pm) = body.get("voicePauseMedia").and_then(|v| v.as_bool()) {
             s.settings.voice_pause_media = pm;
         }
+        if let Some(le) = body.get("liveChatEnabled").and_then(|v| v.as_bool()) {
+            s.settings.live_chat_enabled = le;
+            if !le {
+                crate::live_chat::cancel_active();
+            }
+        }
+        if let Some(ls) = body.get("liveChatShortcut").and_then(|v| v.as_str()) {
+            match crate::voice::normalize_voice_shortcut(ls) {
+                Some(norm) => {
+                    if let Some(owner) = shortcut_conflict(
+                        &norm,
+                        &[
+                            (&s.settings.translate_shortcut, "Instant Translation"),
+                            (&s.settings.voice_shortcut, "Voice Dictation"),
+                            (&s.settings.live_chat_screen_shortcut, "Live Screen Share"),
+                            (&s.settings.paste_file_shortcut, "Paste as File"),
+                        ],
+                    ) {
+                        let _ = send_json(
+                            req,
+                            422,
+                            &origin,
+                            Some(json!({
+                                "code": "E_VALIDATION",
+                                "field": "liveChatShortcut",
+                                "message": format!("Shortcut is already used by {}.", owner)
+                            })),
+                        );
+                        return;
+                    }
+                    s.settings.live_chat_shortcut = norm;
+                }
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "liveChatShortcut",
+                            "message": "Choose a safe chord or function key (e.g. Alt+B, Ctrl+Alt+B, or F7)."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(lss) = body.get("liveChatScreenShortcut").and_then(|v| v.as_str()) {
+            match crate::voice::normalize_voice_shortcut(lss) {
+                Some(norm) => {
+                    if let Some(owner) = shortcut_conflict(
+                        &norm,
+                        &[
+                            (&s.settings.translate_shortcut, "Instant Translation"),
+                            (&s.settings.voice_shortcut, "Voice Dictation"),
+                            (&s.settings.live_chat_shortcut, "Live Talk"),
+                            (&s.settings.paste_file_shortcut, "Paste as File"),
+                        ],
+                    ) {
+                        let _ = send_json(
+                            req,
+                            422,
+                            &origin,
+                            Some(json!({
+                                "code": "E_VALIDATION",
+                                "field": "liveChatScreenShortcut",
+                                "message": format!("Shortcut is already used by {}.", owner)
+                            })),
+                        );
+                        return;
+                    }
+                    s.settings.live_chat_screen_shortcut = norm;
+                }
+                None => {
+                    let _ = send_json(
+                        req,
+                        422,
+                        &origin,
+                        Some(json!({
+                            "code": "E_VALIDATION",
+                            "field": "liveChatScreenShortcut",
+                            "message": "Choose a safe chord or function key (e.g. Alt+Shift+S or F6)."
+                        })),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(es) = body.get("liveChatEchoSafe").and_then(|v| v.as_bool()) {
+            s.settings.live_chat_echo_safe = es;
+        }
+        if let Some(lpm) = body.get("liveChatPauseMedia").and_then(|v| v.as_bool()) {
+            s.settings.live_chat_pause_media = lpm;
+        }
+        if let Some(sec) = body.get("liveChatScreenMaxSec").and_then(|v| v.as_u64()) {
+            s.settings.live_chat_screen_max_sec = (sec as u32).clamp(
+                crate::live_chat::MIN_SCREEN_MAX_SEC,
+                crate::live_chat::MAX_SCREEN_MAX_SEC,
+            );
+        }
         if let Some(pe) = body.get("pasteFileEnabled").and_then(|v| v.as_bool()) {
             s.settings.paste_file_enabled = pe;
         }
@@ -857,6 +961,8 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                         &[
                             (&s.settings.translate_shortcut, "Instant Translation"),
                             (&s.settings.voice_shortcut, "Voice Dictation"),
+                            (&s.settings.live_chat_shortcut, "Live Talk"),
+                            (&s.settings.live_chat_screen_shortcut, "Live Screen Share"),
                         ],
                     ) {
                         let _ = send_json(
@@ -918,6 +1024,7 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
     }
 
     if path == "/api/hook/pause" && *req.method() == Method::Post {
+        crate::live_chat::cancel_active();
         {
             let mut s = state.lock().unwrap();
             s.settings.paused = true;
@@ -1446,6 +1553,31 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
             out.push(TABLE[(triple & 0x3F) as usize] as char);
         } else {
             out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
         }
     }
     out
