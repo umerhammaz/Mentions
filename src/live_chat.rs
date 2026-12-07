@@ -52,6 +52,8 @@ const PREBUFFER_MAX_CHUNKS: usize = 20; // 2s local pre-buffer for zero-wait sta
 #[cfg(windows)]
 const HYBRID_VAD_SILENCE_CHUNKS: usize = 7; // ~700ms pause triggers audioStreamEnd flush
 #[cfg(windows)]
+const THINKING_TIMEOUT_MS: u64 = 4_000;
+#[cfg(windows)]
 const OUT_SAMPLE_RATE: u32 = 24_000;
 #[cfg(windows)]
 const OUT_CHANNELS: u16 = 1;
@@ -219,6 +221,7 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
         } else {
             Cue::LiveStart
         });
+        sound::release_device();
 
         let label = if with_screen {
             "Live + Screen · Starting..."
@@ -1177,7 +1180,7 @@ fn run_live_session(req: StartReq) {
         }
     }
     let playback_thread = thread::spawn(move || {
-        run_waveout_player(audio_rx);
+        run_waveout_player(audio_rx, session_id);
     });
 
     let last_activity = Arc::new(AtomicU64::new(now_epoch_ms()));
@@ -1474,6 +1477,7 @@ fn run_mic_and_screen_loop(
 
     let mut utterance_active = false;
     let mut silence_chunks: usize = 0;
+    let mut thinking_since: Option<Instant> = None;
     let mut screen_started_at: Option<Instant> = if SCREEN_ON.load(Ordering::Acquire) {
         Some(Instant::now())
     } else {
@@ -1657,56 +1661,80 @@ fn run_mic_and_screen_loop(
                                 .saturating_sub(PLAYBACK_END_EPOCH_MS.load(Ordering::Acquire))
                                 < ECHO_TAIL_MS));
 
+                if !THINKING_STATE.load(Ordering::Acquire) {
+                    thinking_since = None;
+                } else if thinking_since
+                    .is_some_and(|t| t.elapsed().as_millis() as u64 >= THINKING_TIMEOUT_MS)
+                {
+                    THINKING_STATE.store(false, Ordering::Release);
+                    thinking_since = None;
+                    if !SPEAKING_STATE.load(Ordering::Acquire) {
+                        refresh_pill(
+                            SCREEN_ON.load(Ordering::Acquire),
+                            PillPhase::Listening,
+                            SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                        );
+                    }
+                }
+
                 if echo_muted {
                     utterance_active = false;
                     silence_chunks = 0;
                 } else {
                     let is_speech = voice::pcm16_rms(&chunk) >= cfg.silence_rms as f32;
-                    if is_speech {
-                        last_activity.store(now_epoch_ms(), Ordering::Release);
-                        utterance_active = true;
-                        silence_chunks = 0;
-                        if THINKING_STATE.swap(false, Ordering::AcqRel)
-                            && !SPEAKING_STATE.load(Ordering::Acquire)
-                        {
-                            refresh_pill(
-                                SCREEN_ON.load(Ordering::Acquire),
-                                PillPhase::Listening,
-                                SCREEN_TARGET_HWND.load(Ordering::Acquire),
-                            );
-                        }
-                    } else if utterance_active {
-                        silence_chunks += 1;
-                    }
+                    // After audioStreamEnd, withhold ambient silence so we never trigger a self-interrupt.
+                    let hold_for_thinking = THINKING_STATE.load(Ordering::Acquire)
+                        && (cfg.echo_safe || !is_speech);
 
-                    if let Some(ws) = active_ws.as_ref() {
-                        if let Err(e) = send_audio_chunk(ws, &chunk) {
-                            loop_err = Some(e);
-                            break;
-                        }
-                        // Hybrid VAD: flush end-of-speech cleanly so Gemini responds without stall.
-                        if utterance_active && silence_chunks >= HYBRID_VAD_SILENCE_CHUNKS {
-                            utterance_active = false;
+                    if !hold_for_thinking {
+                        if is_speech {
+                            last_activity.store(now_epoch_ms(), Ordering::Release);
+                            utterance_active = true;
                             silence_chunks = 0;
-                            if let Err(e) = send_audio_stream_end(ws) {
-                                loop_err = Some(e);
-                                break;
-                            }
-                            if !SPEAKING_STATE.load(Ordering::Acquire)
-                                && !THINKING_STATE.swap(true, Ordering::AcqRel)
+                            thinking_since = None;
+                            if THINKING_STATE.swap(false, Ordering::AcqRel)
+                                && !SPEAKING_STATE.load(Ordering::Acquire)
                             {
                                 refresh_pill(
                                     SCREEN_ON.load(Ordering::Acquire),
-                                    PillPhase::Thinking,
+                                    PillPhase::Listening,
                                     SCREEN_TARGET_HWND.load(Ordering::Acquire),
                                 );
                             }
+                        } else if utterance_active {
+                            silence_chunks += 1;
                         }
-                    } else {
-                        if prebuffer.len() >= PREBUFFER_MAX_CHUNKS {
-                            prebuffer.pop_front();
+
+                        if let Some(ws) = active_ws.as_ref() {
+                            if let Err(e) = send_audio_chunk(ws, &chunk) {
+                                loop_err = Some(e);
+                                break;
+                            }
+                            // Hybrid VAD: flush end-of-speech cleanly so Gemini responds without stall.
+                            if utterance_active && silence_chunks >= HYBRID_VAD_SILENCE_CHUNKS {
+                                utterance_active = false;
+                                silence_chunks = 0;
+                                if let Err(e) = send_audio_stream_end(ws) {
+                                    loop_err = Some(e);
+                                    break;
+                                }
+                                thinking_since = Some(Instant::now());
+                                if !SPEAKING_STATE.load(Ordering::Acquire)
+                                    && !THINKING_STATE.swap(true, Ordering::AcqRel)
+                                {
+                                    refresh_pill(
+                                        SCREEN_ON.load(Ordering::Acquire),
+                                        PillPhase::Thinking,
+                                        SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                                    );
+                                }
+                            }
+                        } else {
+                            if prebuffer.len() >= PREBUFFER_MAX_CHUNKS {
+                                prebuffer.pop_front();
+                            }
+                            prebuffer.push_back(chunk);
                         }
-                        prebuffer.push_back(chunk);
                     }
                 }
             }
@@ -1778,7 +1806,7 @@ fn send_video_frame(ws: &AsyncWinHttpWs, jpeg: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
+fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>, session_id: u64) {
     use windows_sys::Win32::Media::Audio::{
         waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
         waveOutWrite, HWAVEOUT, WAVEFORMATEX, WAVEHDR,
@@ -1801,36 +1829,72 @@ fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
         cbSize: 0,
     };
 
-    let mut hwo: HWAVEOUT = std::ptr::null_mut();
-    let opened = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == 0 };
-    if !opened || hwo.is_null() {
-        return;
-    }
-
-    let mut in_flight: VecDeque<(Box<WAVEHDR>, Box<[u8]>)> = VecDeque::new();
-    PLAYBACK_ACTIVE.store(false, Ordering::Release);
-
-    let reclaim_done = |hwo: HWAVEOUT, q: &mut VecDeque<(Box<WAVEHDR>, Box<[u8]>)>| {
-        while let Some((hdr, _)) = q.front() {
-            let hdr_ptr: *const WAVEHDR = &**hdr;
-            let done = unsafe {
-                (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
-            };
-            if !done {
-                break;
-            }
-            if let Some((mut h, _)) = q.pop_front() {
-                unsafe {
-                    waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-                }
-            }
-        }
-        let active = !q.is_empty();
-        let was_active = PLAYBACK_ACTIVE.swap(active, Ordering::AcqRel);
-        if was_active && !active {
-            PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+    let open_device = || -> Result<HWAVEOUT, u32> {
+        let mut dev: HWAVEOUT = std::ptr::null_mut();
+        let rc = unsafe { waveOutOpen(&mut dev, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
+        if rc == 0 && !dev.is_null() {
+            Ok(dev)
+        } else {
+            Err(if rc != 0 { rc } else { 1 })
         }
     };
+
+    let close_device =
+        |hwo: &mut Option<HWAVEOUT>, q: &mut VecDeque<(Box<WAVEHDR>, Box<[u8]>)>| {
+            if let Some(dev) = hwo.take() {
+                unsafe {
+                    waveOutReset(dev);
+                    while let Some((mut h, _)) = q.pop_front() {
+                        waveOutUnprepareHeader(
+                            dev,
+                            h.as_mut(),
+                            std::mem::size_of::<WAVEHDR>() as u32,
+                        );
+                    }
+                    waveOutClose(dev);
+                }
+            }
+            PLAYBACK_ACTIVE.store(false, Ordering::Release);
+            PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+        };
+
+    let reclaim_done =
+        |hwo: Option<HWAVEOUT>, q: &mut VecDeque<(Box<WAVEHDR>, Box<[u8]>)>| {
+            let Some(dev) = hwo else {
+                return;
+            };
+            while let Some((hdr, _)) = q.front() {
+                let hdr_ptr: *const WAVEHDR = &**hdr;
+                let done = unsafe {
+                    (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE)
+                        != 0
+                };
+                if !done {
+                    break;
+                }
+                if let Some((mut h, _)) = q.pop_front() {
+                    unsafe {
+                        waveOutUnprepareHeader(
+                            dev,
+                            h.as_mut(),
+                            std::mem::size_of::<WAVEHDR>() as u32,
+                        );
+                    }
+                }
+            }
+            let active = !q.is_empty();
+            let was_active = PLAYBACK_ACTIVE.swap(active, Ordering::AcqRel);
+            if was_active && !active {
+                PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+            }
+        };
+
+    // Open lazily on first PCM chunk so waveOut binds after waveInOpen/HFP switches settle.
+    let mut hwo: Option<HWAVEOUT> = None;
+    let mut in_flight: VecDeque<(Box<WAVEHDR>, Box<[u8]>)> = VecDeque::new();
+    let mut carry: Option<u8> = None;
+    let mut last_reported_err: u32 = 0;
+    PLAYBACK_ACTIVE.store(false, Ordering::Release);
 
     loop {
         let timeout = if in_flight.is_empty() {
@@ -1839,56 +1903,114 @@ fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
             Duration::from_millis(12)
         };
         match rx.recv_timeout(timeout) {
-            Ok(AudioOutCmd::Pcm(pcm)) => {
+            Ok(AudioOutCmd::Pcm(raw_pcm)) => {
                 reclaim_done(hwo, &mut in_flight);
+                if raw_pcm.is_empty() {
+                    continue;
+                }
+                // Maintain strict 2-byte alignment for 16-bit PCM frames across chunks.
+                let mut pcm = if let Some(prev) = carry.take() {
+                    let mut v = Vec::with_capacity(raw_pcm.len() + 1);
+                    v.push(prev);
+                    v.extend_from_slice(&raw_pcm);
+                    v
+                } else {
+                    raw_pcm
+                };
+                if pcm.len() % 2 != 0 {
+                    carry = pcm.pop();
+                }
                 if pcm.is_empty() {
                     continue;
                 }
-                let mut boxed_buf = pcm.into_boxed_slice();
-                let mut hdr: WAVEHDR = unsafe { std::mem::zeroed() };
-                hdr.lpData = boxed_buf.as_mut_ptr();
-                hdr.dwBufferLength = boxed_buf.len() as u32;
-                let mut boxed_hdr = Box::new(hdr);
-                let queued = unsafe {
-                    if waveOutPrepareHeader(
-                        hwo,
-                        boxed_hdr.as_mut(),
-                        std::mem::size_of::<WAVEHDR>() as u32,
-                    ) == 0
-                    {
-                        if waveOutWrite(
-                            hwo,
+
+                let mut last_err: u32 = 0;
+                let mut queued = false;
+                for attempt in 0..2 {
+                    if hwo.is_none() {
+                        match open_device() {
+                            Ok(dev) => hwo = Some(dev),
+                            Err(rc) => {
+                                last_err = rc;
+                                if attempt == 0 {
+                                    sound::release_device();
+                                    thread::sleep(Duration::from_millis(40));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(dev) = hwo else {
+                        break;
+                    };
+
+                    let mut boxed_buf = pcm.clone().into_boxed_slice();
+                    let mut hdr: WAVEHDR = unsafe { std::mem::zeroed() };
+                    hdr.lpData = boxed_buf.as_mut_ptr();
+                    hdr.dwBufferLength = boxed_buf.len() as u32;
+                    let mut boxed_hdr = Box::new(hdr);
+
+                    let prep_rc = unsafe {
+                        waveOutPrepareHeader(
+                            dev,
                             boxed_hdr.as_mut(),
                             std::mem::size_of::<WAVEHDR>() as u32,
-                        ) == 0
-                        {
-                            true
-                        } else {
+                        )
+                    };
+                    if prep_rc == 0 {
+                        let write_rc = unsafe {
+                            waveOutWrite(
+                                dev,
+                                boxed_hdr.as_mut(),
+                                std::mem::size_of::<WAVEHDR>() as u32,
+                            )
+                        };
+                        if write_rc == 0 {
+                            PLAYBACK_ACTIVE.store(true, Ordering::Release);
+                            in_flight.push_back((boxed_hdr, boxed_buf));
+                            last_reported_err = 0;
+                            queued = true;
+                            break;
+                        }
+                        last_err = write_rc;
+                        unsafe {
                             waveOutUnprepareHeader(
-                                hwo,
+                                dev,
                                 boxed_hdr.as_mut(),
                                 std::mem::size_of::<WAVEHDR>() as u32,
                             );
-                            false
                         }
                     } else {
-                        false
+                        last_err = prep_rc;
                     }
-                };
-                if queued {
-                    PLAYBACK_ACTIVE.store(true, Ordering::Release);
-                    in_flight.push_back((boxed_hdr, boxed_buf));
+
+                    // Device handle likely went stale (headset/profile switch); reopen once.
+                    close_device(&mut hwo, &mut in_flight);
+                }
+
+                if !queued && last_err != 0 && last_err != last_reported_err && is_gen_current(session_id)
+                {
+                    last_reported_err = last_err;
+                    suggest::show_live_pill(
+                        &format!("Live · Audio err ({})", last_err),
+                        SCREEN_ON.load(Ordering::Acquire),
+                        SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                        0,
+                    );
                 }
             }
             Ok(AudioOutCmd::Flush) => {
-                unsafe {
-                    waveOutReset(hwo);
-                    while let Some((mut h, _)) = in_flight.pop_front() {
-                        waveOutUnprepareHeader(
-                            hwo,
-                            h.as_mut(),
-                            std::mem::size_of::<WAVEHDR>() as u32,
-                        );
+                carry = None;
+                if let Some(dev) = hwo {
+                    unsafe {
+                        waveOutReset(dev);
+                        while let Some((mut h, _)) = in_flight.pop_front() {
+                            waveOutUnprepareHeader(
+                                dev,
+                                h.as_mut(),
+                                std::mem::size_of::<WAVEHDR>() as u32,
+                            );
+                        }
                     }
                 }
                 PLAYBACK_ACTIVE.store(false, Ordering::Release);
@@ -1903,15 +2025,7 @@ fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
         }
     }
 
-    unsafe {
-        waveOutReset(hwo);
-        while let Some((mut h, _)) = in_flight.pop_front() {
-            waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-        }
-        waveOutClose(hwo);
-    }
-    PLAYBACK_ACTIVE.store(false, Ordering::Release);
-    PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+    close_device(&mut hwo, &mut in_flight);
 }
 
 #[cfg(windows)]

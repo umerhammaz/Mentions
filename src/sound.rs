@@ -55,7 +55,13 @@ static LAST_PLAY_CUE: AtomicU8 = AtomicU8::new(255);
 static CUE_BLEED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
-static CUE_TX: OnceLock<mpsc::SyncSender<(Cue, bool)>> = OnceLock::new();
+enum SoundCmd {
+    Play(Cue, bool),
+    Release,
+}
+
+#[cfg(windows)]
+static CUE_TX: OnceLock<mpsc::SyncSender<SoundCmd>> = OnceLock::new();
 
 pub fn is_valid_style(style: &str) -> bool {
     matches!(style, "metallic" | "glass" | "minimal")
@@ -114,7 +120,7 @@ pub fn start_sound_engine(state: Arc<Mutex<AppState>>) {
     #[cfg(windows)]
     {
         let _ = CUE_TX.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<(Cue, bool)>(4);
+            let (tx, rx) = mpsc::sync_channel::<SoundCmd>(4);
             thread::spawn(move || {
                 run_sound_worker(rx);
             });
@@ -163,7 +169,7 @@ pub fn play(cue: Cue) {
             Ordering::Release,
         );
         if let Some(tx) = CUE_TX.get() {
-            let _ = tx.try_send((cue, false));
+            let _ = tx.try_send(SoundCmd::Play(cue, false));
         }
     }
     #[cfg(not(windows))]
@@ -182,12 +188,19 @@ pub fn preview(cue: Cue) {
             Ordering::Release,
         );
         if let Some(tx) = CUE_TX.get() {
-            let _ = tx.try_send((cue, true));
+            let _ = tx.try_send(SoundCmd::Play(cue, true));
         }
     }
     #[cfg(not(windows))]
     {
         let _ = cue;
+    }
+}
+
+pub fn release_device() {
+    #[cfg(windows)]
+    if let Some(tx) = CUE_TX.get() {
+        let _ = tx.try_send(SoundCmd::Release);
     }
 }
 
@@ -729,7 +742,7 @@ fn build_cue_bank(style: u8, volume: u32) -> [Box<[u8]>; CUE_COUNT] {
 }
 
 #[cfg(windows)]
-fn run_sound_worker(rx: mpsc::Receiver<(Cue, bool)>) {
+fn run_sound_worker(rx: mpsc::Receiver<SoundCmd>) {
     use windows_sys::Win32::Media::Audio::{
         waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
         waveOutWrite, HWAVEOUT, WAVEFORMATEX, WAVEHDR,
@@ -766,6 +779,7 @@ fn run_sound_worker(rx: mpsc::Receiver<(Cue, bool)>) {
     let mut bank = build_cue_bank(STYLE.load(Ordering::Acquire), VOLUME.load(Ordering::Acquire));
     let mut hwo: Option<HWAVEOUT> = None;
     let mut active_buf: Option<(Box<WAVEHDR>, Box<[u8]>)> = None;
+    let mut release_after_idle = false;
 
     let close_device = |hwo: &mut Option<HWAVEOUT>, active: &mut Option<(Box<WAVEHDR>, Box<[u8]>)>| {
         if let Some(dev) = hwo.take() {
@@ -783,28 +797,69 @@ fn run_sound_worker(rx: mpsc::Receiver<(Cue, bool)>) {
         }
     };
 
+    let wait_done_then_close =
+        |hwo: &mut Option<HWAVEOUT>, active: &mut Option<(Box<WAVEHDR>, Box<[u8]>)>| {
+            if let Some((ref hdr, _)) = active {
+                for _ in 0..20 {
+                    let hdr_ptr: *const WAVEHDR = &**hdr;
+                    let done = unsafe {
+                        (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags))
+                            & WHDR_DONE)
+                            != 0
+                    };
+                    if done {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            close_device(hwo, active);
+        };
+
     loop {
+        let wait_ms = if release_after_idle || crate::live_chat::is_active() {
+            220
+        } else {
+            WARM_IDLE_MS
+        };
         let wait_result = if hwo.is_some() {
-            rx.recv_timeout(Duration::from_millis(WARM_IDLE_MS))
+            rx.recv_timeout(Duration::from_millis(wait_ms))
         } else {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
 
-        let (mut cue, mut is_preview) = match wait_result {
+        let cmd = match wait_result {
             Ok(item) => item,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Close idle device so headphone/Bluetooth swaps stay self-healing.
-                close_device(&mut hwo, &mut active_buf);
+                release_after_idle = false;
+                // Close idle device so headphone/Bluetooth swaps and Live Talk stay conflict-free.
+                wait_done_then_close(&mut hwo, &mut active_buf);
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
+        let mut next_play: Option<(Cue, bool)> = match cmd {
+            SoundCmd::Play(c, p) => Some((c, p)),
+            SoundCmd::Release => {
+                release_after_idle = true;
+                None
+            }
+        };
+
         // Drain burst backlog and keep only the latest cue so rapid presses never pile up.
         while let Ok(newer) = rx.try_recv() {
-            cue = newer.0;
-            is_preview = newer.1;
+            match newer {
+                SoundCmd::Play(c, p) => next_play = Some((c, p)),
+                SoundCmd::Release => release_after_idle = true,
+            }
         }
+
+        let Some((cue, is_preview)) = next_play else {
+            release_after_idle = false;
+            wait_done_then_close(&mut hwo, &mut active_buf);
+            continue;
+        };
 
         let rev = CONFIG_REV.load(Ordering::Acquire);
         if rev != cached_rev {
