@@ -522,7 +522,10 @@ unsafe extern "system" fn async_ws_callback(
                 let ws_status =
                     unsafe { &*(lpvstatusinformation as *const WINHTTP_WEB_SOCKET_STATUS) };
                 let n = (ws_status.dwBytesTransferred as usize).min(RECV_BUF_BYTES);
-                let data = unsafe { (&(*state.recv_buf.get())[..n]).to_vec() };
+                let data = unsafe {
+                    let buf: &Box<[u8; RECV_BUF_BYTES]> = &*state.recv_buf.get();
+                    buf[..n].to_vec()
+                };
                 if let Ok(mut io) = state.io.lock() {
                     io.recv_in_flight = false;
                     io.recv_ready = Some((data, ws_status.eBufferType));
