@@ -2168,7 +2168,12 @@ const screen = {
     }
 
     async function copyDiagnostics() {
-      const text = JSON.stringify({ health: state.health, settings }, null, 2);
+      let liveAudio = state.health?.liveAudio || null;
+      try {
+        const fresh = await request("/api/live/diagnostics", { timeout: 2000 });
+        if (fresh) liveAudio = fresh;
+      } catch {}
+      const text = JSON.stringify({ health: state.health, liveAudio, settings }, null, 2);
       try { await navigator.clipboard.writeText(text); toast({ message: "Diagnostics copied." }); } catch { toast({ message: "Couldn't copy." }); }
     }
 

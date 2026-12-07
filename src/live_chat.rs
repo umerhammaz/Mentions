@@ -13,11 +13,9 @@ use crate::suggest;
 use crate::translate;
 #[cfg(windows)]
 use crate::voice::{self, MediaResumeGuard, WinHttpWs};
-#[cfg(windows)]
 use serde_json::{json, Value};
 #[cfg(windows)]
 use std::cell::UnsafeCell;
-#[cfg(windows)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -53,8 +51,22 @@ const PREBUFFER_MAX_CHUNKS: usize = 20; // 2s local pre-buffer for zero-wait sta
 const HYBRID_VAD_SILENCE_CHUNKS: usize = 7; // ~700ms pause triggers audioStreamEnd flush
 #[cfg(windows)]
 const THINKING_TIMEOUT_MS: u64 = 4_000;
-#[cfg(windows)]
 const OUT_SAMPLE_RATE: u32 = 24_000;
+const MIN_OUT_SAMPLE_RATE: u32 = 8_000;
+const MAX_OUT_SAMPLE_RATE: u32 = 48_000;
+const MAX_AUDIO_QUEUE_BYTES: usize = 288 * 1024; // ~6s @ 24kHz 16-bit mono
+#[cfg(windows)]
+const AUDIO_CHANNEL_CAP: usize = 64;
+#[cfg(windows)]
+const TURN_PREBUFFER_MS: usize = 80;
+#[cfg(windows)]
+const FADE_SAMPLES: usize = 96; // 4ms @ 24kHz anti-click ramp
+#[cfg(windows)]
+const WASAPI_BUFFER_HNS: i64 = 2_000_000; // 200ms in 100ns units
+#[cfg(windows)]
+const MAX_AUDIO_RECOVERIES: u32 = 4;
+#[cfg(windows)]
+const INTERRUPT_BURST_WINDOW_MS: u64 = 2_000;
 #[cfg(windows)]
 const OUT_CHANNELS: u16 = 1;
 #[cfg(windows)]
@@ -78,7 +90,7 @@ const SCREEN_INTERVAL_MS: u64 = 1_000;
 #[cfg(windows)]
 const SCREEN_MAX_WIDTH: i32 = 1_024;
 #[cfg(windows)]
-const ECHO_TAIL_MS: u64 = 220;
+const ECHO_TAIL_MS: u64 = 320;
 #[cfg(windows)]
 const PILL_ERROR_MS: u32 = 2_600;
 #[cfg(windows)]
@@ -145,9 +157,144 @@ struct StartReq {
 
 #[cfg(windows)]
 enum AudioOutCmd {
-    Pcm(Vec<u8>),
+    Pcm { rate: u32, pcm: Vec<u8> },
+    Cue(Vec<u8>),
+    TurnComplete,
     Flush,
     Stop,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LiveAudioDiagnostics {
+    backend: String,
+    selection_reason: String,
+    capture_device: String,
+    render_device: String,
+    sample_rate: u32,
+    pcm_chunks: u64,
+    pcm_bytes: u64,
+    peak_pcm_rms: u32,
+    dropped_bytes: u64,
+    interrupted_count: u64,
+    flush_count: u64,
+    device_invalidated_count: u64,
+    session_muted: Option<bool>,
+    session_volume: Option<f32>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EndpointInfo {
+    id: String,
+    name: String,
+    container_id: String,
+    enumerator: String,
+    form_factor: u32,
+}
+
+fn parse_pcm_rate(mime: &str) -> u32 {
+    for part in mime.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed
+            .strip_prefix("rate=")
+            .or_else(|| trimmed.strip_prefix("RATE="))
+        {
+            if let Ok(rate) = val.trim().parse::<u32>() {
+                if (MIN_OUT_SAMPLE_RATE..=MAX_OUT_SAMPLE_RATE).contains(&rate) {
+                    return rate;
+                }
+            }
+        }
+    }
+    OUT_SAMPLE_RATE
+}
+
+fn pick_render_target<'a>(
+    capture: Option<&EndpointInfo>,
+    console: Option<&'a EndpointInfo>,
+    comms: Option<&'a EndpointInfo>,
+    all_renders: &'a [EndpointInfo],
+) -> Option<(&'a EndpointInfo, &'static str)> {
+    let is_hfp = |ep: &EndpointInfo| ep.enumerator.eq_ignore_ascii_case("BTHHFENUM");
+    let is_a2dp = |ep: &EndpointInfo| ep.enumerator.eq_ignore_ascii_case("BTHENUM");
+    let same_container = |a: &EndpointInfo, b: &EndpointInfo| {
+        !a.container_id.is_empty() && a.container_id.eq_ignore_ascii_case(&b.container_id)
+    };
+
+    if let Some(cap) = capture {
+        let cap_has_hfp_sibling = all_renders
+            .iter()
+            .any(|r| is_hfp(r) && same_container(cap, r));
+        if is_hfp(cap) || cap_has_hfp_sibling {
+            if let Some(matched) = all_renders
+                .iter()
+                .find(|r| is_hfp(r) && same_container(cap, r))
+            {
+                return Some((matched, "hfp-match"));
+            }
+            if let Some(c) = comms {
+                if !is_a2dp(c) || same_container(cap, c) {
+                    return Some((c, "communications"));
+                }
+            }
+            if let Some(any_hfp) = all_renders.iter().find(|r| is_hfp(r)) {
+                return Some((any_hfp, "hfp-fallback"));
+            }
+        }
+        if let (Some(c), Some(con)) = (comms, console) {
+            if c.id != con.id && same_container(cap, c) && !is_a2dp(c) {
+                return Some((c, "headset-comms"));
+            }
+        }
+    }
+
+    if let Some(con) = console {
+        return Some((con, "console"));
+    }
+    comms.map(|c| (c, "communications"))
+}
+
+fn push_capped_pcm(queue: &mut VecDeque<u8>, incoming: &[u8], max_bytes: usize) -> usize {
+    let usable = incoming.len() & !1;
+    if usable == 0 || max_bytes < 2 {
+        return 0;
+    }
+    let slice = &incoming[..usable];
+    let mut dropped = 0usize;
+    if slice.len() >= max_bytes {
+        dropped += queue.len() + (slice.len() - max_bytes);
+        queue.clear();
+        let start = (slice.len() - max_bytes) & !1;
+        queue.extend(&slice[start..]);
+        return dropped;
+    }
+    let excess = (queue.len() + slice.len()).saturating_sub(max_bytes);
+    if excess > 0 {
+        let trim = (excess + 1) & !1;
+        let actual = trim.min(queue.len());
+        queue.drain(..actual);
+        dropped += actual;
+    }
+    queue.extend(slice);
+    dropped
+}
+
+#[cfg(any(windows, test))]
+fn apply_fade_in_i16(pcm: &mut [u8], ramp_samples: usize) {
+    let total_samples = pcm.len() / 2;
+    let count = total_samples.min(ramp_samples);
+    if count <= 1 {
+        return;
+    }
+    for i in 0..count {
+        let idx = i * 2;
+        let sample = i16::from_le_bytes([pcm[idx], pcm[idx + 1]]) as f32;
+        let scale = (i as f32) / (count as f32);
+        let scaled = (sample * scale).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let bytes = scaled.to_le_bytes();
+        pcm[idx] = bytes[0];
+        pcm[idx + 1] = bytes[1];
+    }
 }
 
 #[cfg(windows)]
@@ -162,9 +309,10 @@ static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
 #[cfg(windows)]
 static ACTIVE_WS: OnceLock<Mutex<Option<Arc<AsyncWinHttpWs>>>> = OnceLock::new();
 #[cfg(windows)]
-static AUDIO_OUT_TX: OnceLock<Mutex<Option<mpsc::Sender<AudioOutCmd>>>> = OnceLock::new();
+static AUDIO_OUT_TX: OnceLock<Mutex<Option<mpsc::SyncSender<AudioOutCmd>>>> = OnceLock::new();
 #[cfg(windows)]
 static LAST_REPLY: OnceLock<Mutex<String>> = OnceLock::new();
+static LIVE_DIAG: OnceLock<Mutex<LiveAudioDiagnostics>> = OnceLock::new();
 #[cfg(windows)]
 static PREVIEW_CACHE: OnceLock<Mutex<VecDeque<PreviewCacheEntry>>> = OnceLock::new();
 #[cfg(windows)]
@@ -183,12 +331,71 @@ static SPEAKING_STATE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static THINKING_STATE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
+static TURN_COMPLETE_STATE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static AUTO_ECHO_HOLD: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static AUDIO_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static AUDIO_STOP_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static PLAYBACK_END_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static PLAYBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn diag_cell() -> &'static Mutex<LiveAudioDiagnostics> {
+    LIVE_DIAG.get_or_init(|| Mutex::new(LiveAudioDiagnostics::default()))
+}
+
+#[cfg(windows)]
+fn update_diag(f: impl FnOnce(&mut LiveAudioDiagnostics)) {
+    if let Ok(mut d) = diag_cell().lock() {
+        f(&mut d);
+    }
+}
+
+pub fn diagnostics_json() -> Value {
+    let d = diag_cell()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    json!({
+        "active": is_active(),
+        "backend": d.backend,
+        "selectionReason": d.selection_reason,
+        "captureDevice": d.capture_device,
+        "renderDevice": d.render_device,
+        "sampleRate": d.sample_rate,
+        "pcmChunks": d.pcm_chunks,
+        "pcmBytes": d.pcm_bytes,
+        "peakPcmRms": d.peak_pcm_rms,
+        "droppedBytes": d.dropped_bytes,
+        "interruptedCount": d.interrupted_count,
+        "flushCount": d.flush_count,
+        "deviceInvalidatedCount": d.device_invalidated_count,
+        "sessionMuted": d.session_muted,
+        "sessionVolume": d.session_volume,
+        "lastError": d.last_error,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn enqueue_cue_pcm(pcm: Vec<u8>) {
+    if pcm.is_empty() || !is_active() {
+        return;
+    }
+    if let Some(cell) = AUDIO_OUT_TX.get() {
+        if let Ok(g) = cell.try_lock() {
+            if let Some(tx) = g.as_ref() {
+                let _ = tx.try_send(AudioOutCmd::Cue(pcm));
+            }
+        }
+    }
+}
+
 pub fn start_live_chat_engine(state: Arc<Mutex<AppState>>) {
     let _ = APP_STATE.set(state);
+    let _ = diag_cell();
     #[cfg(windows)]
     {
         let _ = ACTIVE_WS.get_or_init(|| Mutex::new(None));
@@ -214,13 +421,14 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
         SCREEN_FORCE_NOW.store(with_screen, Ordering::Release);
         SPEAKING_STATE.store(false, Ordering::Release);
         THINKING_STATE.store(false, Ordering::Release);
+        TURN_COMPLETE_STATE.store(false, Ordering::Release);
+        AUTO_ECHO_HOLD.store(false, Ordering::Release);
+        AUDIO_FLUSH_PENDING.store(false, Ordering::Release);
+        AUDIO_STOP_PENDING.store(false, Ordering::Release);
+        update_diag(|d| *d = LiveAudioDiagnostics::default());
         dispatch_audio_stop();
         spawn_abort_ws();
-        sound::play(if with_screen {
-            Cue::ScreenOn
-        } else {
-            Cue::LiveStart
-        });
+        // Close any warm WinMM cue handle immediately so it never collides with BT HFP mic open.
         sound::release_device();
 
         let label = if with_screen {
@@ -257,6 +465,8 @@ pub fn cancel_active() {
     #[cfg(windows)]
     {
         THINKING_STATE.store(false, Ordering::Release);
+        TURN_COMPLETE_STATE.store(false, Ordering::Release);
+        AUTO_ECHO_HOLD.store(false, Ordering::Release);
         dispatch_audio_stop();
         spawn_abort_ws();
         if was_active {
@@ -349,10 +559,11 @@ fn refresh_pill(screen_on: bool, phase: PillPhase, target_hwnd: isize) {
 
 #[cfg(windows)]
 fn dispatch_audio_stop() {
+    AUDIO_STOP_PENDING.store(true, Ordering::Release);
     if let Some(cell) = AUDIO_OUT_TX.get() {
         if let Ok(mut guard) = cell.try_lock() {
             if let Some(tx) = guard.take() {
-                let _ = tx.send(AudioOutCmd::Stop);
+                let _ = tx.try_send(AudioOutCmd::Stop);
             }
         }
     }
@@ -1173,14 +1384,16 @@ fn run_live_session(req: StartReq) {
         return;
     }
 
-    let (audio_tx, audio_rx) = mpsc::channel::<AudioOutCmd>();
+    AUDIO_STOP_PENDING.store(false, Ordering::Release);
+    AUDIO_FLUSH_PENDING.store(false, Ordering::Release);
+    let (audio_tx, audio_rx) = mpsc::sync_channel::<AudioOutCmd>(AUDIO_CHANNEL_CAP);
     if let Some(cell) = AUDIO_OUT_TX.get() {
         if let Ok(mut g) = cell.lock() {
             *g = Some(audio_tx.clone());
         }
     }
     let playback_thread = thread::spawn(move || {
-        run_waveout_player(audio_rx, session_id);
+        run_audio_player(audio_rx, session_id);
     });
 
     let last_activity = Arc::new(AtomicU64::new(now_epoch_ms()));
@@ -1201,7 +1414,8 @@ fn run_live_session(req: StartReq) {
         Arc::clone(&fatal_error),
     );
 
-    let _ = audio_tx.send(AudioOutCmd::Stop);
+    AUDIO_STOP_PENDING.store(true, Ordering::Release);
+    let _ = audio_tx.try_send(AudioOutCmd::Stop);
     if SESSION_GEN.load(Ordering::Acquire) == session_id {
         if let Some(cell) = AUDIO_OUT_TX.get() {
             if let Ok(mut g) = cell.lock() {
@@ -1224,6 +1438,8 @@ fn run_live_session(req: StartReq) {
         SCREEN_FORCE_NOW.store(false, Ordering::Release);
         SPEAKING_STATE.store(false, Ordering::Release);
         THINKING_STATE.store(false, Ordering::Release);
+        TURN_COMPLETE_STATE.store(false, Ordering::Release);
+        AUTO_ECHO_HOLD.store(false, Ordering::Release);
 
         let err_msg = res
             .err()
@@ -1242,7 +1458,7 @@ fn run_live_session(req: StartReq) {
 fn spawn_recv_thread(
     ws: Arc<AsyncWinHttpWs>,
     session_id: u64,
-    audio_tx: mpsc::Sender<AudioOutCmd>,
+    audio_tx: mpsc::SyncSender<AudioOutCmd>,
     last_activity: Arc<AtomicU64>,
     resume_handle_slot: Arc<Mutex<Option<String>>>,
     reconnect_requested: Arc<AtomicBool>,
@@ -1251,6 +1467,8 @@ fn spawn_recv_thread(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut turn_transcript = String::new();
+        let mut last_interrupt_ms: u64 = 0;
+        let mut rapid_interrupts: u32 = 0;
         while is_gen_current(session_id) {
             let raw = match ws.recv_text_or_timeout(Duration::from_millis(RECV_POLL_MS)) {
                 Ok(Some(s)) => s,
@@ -1300,8 +1518,22 @@ fn spawn_recv_thread(
             };
 
             if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
-                let _ = audio_tx.send(AudioOutCmd::Flush);
+                let now = now_epoch_ms();
+                if now.saturating_sub(last_interrupt_ms) <= INTERRUPT_BURST_WINDOW_MS {
+                    rapid_interrupts += 1;
+                    if rapid_interrupts >= 2 {
+                        // Circuit breaker: damp accidental speaker feedback loops automatically.
+                        AUTO_ECHO_HOLD.store(true, Ordering::Release);
+                    }
+                } else {
+                    rapid_interrupts = 1;
+                }
+                last_interrupt_ms = now;
+                AUDIO_FLUSH_PENDING.store(true, Ordering::Release);
+                let _ = audio_tx.try_send(AudioOutCmd::Flush);
                 THINKING_STATE.store(false, Ordering::Release);
+                TURN_COMPLETE_STATE.store(false, Ordering::Release);
+                update_diag(|d| d.interrupted_count += 1);
                 if SPEAKING_STATE.swap(false, Ordering::AcqRel) {
                     refresh_pill(
                         SCREEN_ON.load(Ordering::Acquire),
@@ -1332,8 +1564,12 @@ fn spawn_recv_thread(
                     };
                     let pcm = base64_decode(b64);
                     if !pcm.is_empty() {
+                        let rate = parse_pcm_rate(mime);
+                        let rms = voice::pcm16_rms(&pcm).round() as u32;
+                        let pcm_len = pcm.len() as u64;
                         last_activity.store(now_epoch_ms(), Ordering::Release);
                         THINKING_STATE.store(false, Ordering::Release);
+                        TURN_COMPLETE_STATE.store(false, Ordering::Release);
                         if !SPEAKING_STATE.swap(true, Ordering::AcqRel) {
                             refresh_pill(
                                 SCREEN_ON.load(Ordering::Acquire),
@@ -1341,7 +1577,17 @@ fn spawn_recv_thread(
                                 SCREEN_TARGET_HWND.load(Ordering::Acquire),
                             );
                         }
-                        let _ = audio_tx.send(AudioOutCmd::Pcm(pcm));
+                        let sent = audio_tx.try_send(AudioOutCmd::Pcm { rate, pcm }).is_ok();
+                        update_diag(|d| {
+                            d.pcm_chunks += 1;
+                            d.pcm_bytes += pcm_len;
+                            if rms > d.peak_pcm_rms {
+                                d.peak_pcm_rms = rms;
+                            }
+                            if !sent {
+                                d.dropped_bytes += pcm_len;
+                            }
+                        });
                     }
                 }
             }
@@ -1368,9 +1614,12 @@ fn spawn_recv_thread(
                     }
                 }
                 turn_transcript.clear();
+                rapid_interrupts = 0;
+                AUTO_ECHO_HOLD.store(false, Ordering::Release);
+                TURN_COMPLETE_STATE.store(true, Ordering::Release);
+                let _ = audio_tx.try_send(AudioOutCmd::TurnComplete);
                 let was_thinking = THINKING_STATE.swap(false, Ordering::AcqRel);
-                let was_speaking = SPEAKING_STATE.swap(false, Ordering::AcqRel);
-                if was_speaking || was_thinking {
+                if !SPEAKING_STATE.load(Ordering::Acquire) && was_thinking {
                     refresh_pill(
                         SCREEN_ON.load(Ordering::Acquire),
                         PillPhase::Listening,
@@ -1391,7 +1640,7 @@ fn run_mic_and_screen_loop(
     cfg: &LiveChatConfig,
     api_key: &str,
     first_ws_rx: mpsc::Receiver<Result<Arc<AsyncWinHttpWs>, String>>,
-    audio_tx: mpsc::Sender<AudioOutCmd>,
+    audio_tx: mpsc::SyncSender<AudioOutCmd>,
     last_activity: Arc<AtomicU64>,
     resume_handle_slot: Arc<Mutex<Option<String>>>,
     reconnect_requested: Arc<AtomicBool>,
@@ -1466,6 +1715,16 @@ fn run_mic_and_screen_loop(
             CoUninitialize();
         }
         return Err("Failed to start microphone".to_string());
+    }
+
+    // Play start cue through Live Talk's WASAPI output after mic opens so BT HFP settles cleanly.
+    let start_cue = if SCREEN_ON.load(Ordering::Acquire) {
+        Cue::ScreenOn
+    } else {
+        Cue::LiveStart
+    };
+    if let Some(pcm) = sound::cue_pcm(start_cue) {
+        let _ = audio_tx.try_send(AudioOutCmd::Cue(pcm));
     }
 
     let mut ws_rx: Option<mpsc::Receiver<Result<Arc<AsyncWinHttpWs>, String>>> = Some(first_ws_rx);
@@ -1644,7 +1903,7 @@ fn run_mic_and_screen_loop(
         let hdr = &mut headers[next_buf_idx];
         let hdr_ptr: *const WAVEHDR = &**hdr;
         let ready = unsafe {
-            (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
+            (std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
         };
         std::sync::atomic::fence(Ordering::Acquire);
 
@@ -1653,10 +1912,12 @@ fn run_mic_and_screen_loop(
             if n > 0 {
                 let chunk = buffers[next_buf_idx][..n].to_vec();
 
-                // Drop mic input during local cue chimes or (in echo-safe mode) while Gemini speaks.
+                // Gate mic input during cues and throughout SPEAKING_STATE + hardware drain tail.
+                let echo_guard = cfg.echo_safe || AUTO_ECHO_HOLD.load(Ordering::Acquire);
                 let echo_muted = sound::is_cue_bleed_window()
-                    || (cfg.echo_safe
-                        && (PLAYBACK_ACTIVE.load(Ordering::Acquire)
+                    || (echo_guard
+                        && (SPEAKING_STATE.load(Ordering::Acquire)
+                            || PLAYBACK_ACTIVE.load(Ordering::Acquire)
                             || now_epoch_ms()
                                 .saturating_sub(PLAYBACK_END_EPOCH_MS.load(Ordering::Acquire))
                                 < ECHO_TAIL_MS));
@@ -1806,226 +2067,800 @@ fn send_video_frame(ws: &AsyncWinHttpWs, jpeg: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>, session_id: u64) {
-    use windows_sys::Win32::Media::Audio::{
-        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
-        waveOutWrite, HWAVEOUT, WAVEFORMATEX, WAVEHDR,
-    };
+struct ComGuard;
 
-    const WAVE_MAPPER: u32 = u32::MAX;
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WHDR_DONE: u32 = 0x0000_0001;
-    const CALLBACK_NULL: u32 = 0;
-
-    let fmt = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM,
-        nChannels: OUT_CHANNELS,
-        nSamplesPerSec: OUT_SAMPLE_RATE,
-        nAvgBytesPerSec: OUT_SAMPLE_RATE
-            * (OUT_CHANNELS as u32)
-            * (OUT_BITS_PER_SAMPLE as u32 / 8),
-        nBlockAlign: OUT_CHANNELS * (OUT_BITS_PER_SAMPLE / 8),
-        wBitsPerSample: OUT_BITS_PER_SAMPLE,
-        cbSize: 0,
-    };
-
-    let open_device = || -> Result<HWAVEOUT, u32> {
-        let mut dev: HWAVEOUT = std::ptr::null_mut();
-        let rc = unsafe { waveOutOpen(&mut dev, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
-        if rc == 0 && !dev.is_null() {
-            Ok(dev)
-        } else {
-            Err(if rc != 0 { rc } else { 1 })
+#[cfg(windows)]
+impl ComGuard {
+    fn init_mta() -> Self {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
         }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn read_prop_string(
+    store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore,
+    key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::PropertiesSystem::PropVariantToStringAlloc;
+
+    unsafe {
+        let pv = store.GetValue(key).ok()?;
+        let pw = PropVariantToStringAlloc(&pv).ok()?;
+        let text = pw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pw.0.cast()));
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn inspect_endpoint(dev: &windows::Win32::Media::Audio::IMMDevice) -> Option<EndpointInfo> {
+    use windows::core::GUID;
+    use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+
+    const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    const PKEY_ENUMERATOR: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 24,
+    };
+    const PKEY_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
+        pid: 2,
+    };
+    const PKEY_FORM_FACTOR: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+        pid: 0,
     };
 
-    let close_device =
-        |hwo: &mut Option<HWAVEOUT>, q: &mut VecDeque<(Box<WAVEHDR>, Box<[u8]>)>| {
-            if let Some(dev) = hwo.take() {
-                unsafe {
-                    waveOutReset(dev);
-                    while let Some((mut h, _)) = q.pop_front() {
-                        waveOutUnprepareHeader(
-                            dev,
-                            h.as_mut(),
-                            std::mem::size_of::<WAVEHDR>() as u32,
-                        );
+    unsafe {
+        let id_pw = dev.GetId().ok()?;
+        let id = id_pw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id_pw.0.cast()));
+        if id.is_empty() {
+            return None;
+        }
+        let store = dev.OpenPropertyStore(STGM_READ).ok();
+        let name = store
+            .as_ref()
+            .and_then(|st| read_prop_string(st, &PKEY_FRIENDLY_NAME))
+            .unwrap_or_default();
+        let enumerator = store
+            .as_ref()
+            .and_then(|st| read_prop_string(st, &PKEY_ENUMERATOR))
+            .unwrap_or_default();
+        let container_id = store
+            .as_ref()
+            .and_then(|st| read_prop_string(st, &PKEY_CONTAINER_ID))
+            .unwrap_or_default();
+        let form_factor = store
+            .as_ref()
+            .and_then(|st| read_prop_string(st, &PKEY_FORM_FACTOR))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        Some(EndpointInfo {
+            id,
+            name,
+            container_id,
+            enumerator,
+            form_factor,
+        })
+    }
+}
+
+#[cfg(windows)]
+struct WasapiOutput {
+    client: windows::Win32::Media::Audio::IAudioClient,
+    render: windows::Win32::Media::Audio::IAudioRenderClient,
+    volume: Option<windows::Win32::Media::Audio::ISimpleAudioVolume>,
+    buffer_frames: u32,
+    sample_rate: u32,
+    started: bool,
+}
+
+#[cfg(windows)]
+impl WasapiOutput {
+    unsafe fn open(sample_rate: u32, force_console: bool) -> Result<Self, String> {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Media::Audio::{
+            eCapture, eCommunications, eConsole, eRender, AudioCategory_Communications,
+            AudioClientProperties, IAudioClient, IAudioClient2, IAudioRenderClient,
+            IAudioSessionControl, IAudioSessionControl2, IMMDevice, IMMDeviceEnumerator,
+            ISimpleAudioVolume, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            AUDCLNT_STREAMOPTIONS_NONE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+        };
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+        const WAVE_FORMAT_PCM_U16: u16 = 1;
+
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("WASAPI enumerator ({:#x})", e.code().0 as u32))?;
+
+            let cap_info = enumerator
+                .GetDefaultAudioEndpoint(eCapture, eConsole)
+                .ok()
+                .and_then(|d| inspect_endpoint(&d));
+            let console_dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok();
+            let comms_dev = enumerator
+                .GetDefaultAudioEndpoint(eRender, eCommunications)
+                .ok();
+            let console_info = console_dev.as_ref().and_then(|d| inspect_endpoint(d));
+            let comms_info = comms_dev.as_ref().and_then(|d| inspect_endpoint(d));
+
+            let mut active_renders: Vec<(EndpointInfo, IMMDevice)> = Vec::new();
+            if let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                let n = col.GetCount().unwrap_or(0);
+                for i in 0..n {
+                    if let Ok(dev) = col.Item(i) {
+                        if let Some(info) = inspect_endpoint(&dev) {
+                            active_renders.push((info, dev));
+                        }
                     }
-                    waveOutClose(dev);
                 }
             }
-            PLAYBACK_ACTIVE.store(false, Ordering::Release);
-            PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
-        };
+            let infos: Vec<EndpointInfo> = active_renders.iter().map(|(i, _)| i.clone()).collect();
 
-    let reclaim_done =
-        |hwo: Option<HWAVEOUT>, q: &mut VecDeque<(Box<WAVEHDR>, Box<[u8]>)>| {
-            let Some(dev) = hwo else {
-                return;
+            let (chosen_info, chosen_dev, reason) = if force_console {
+                let dev = console_dev
+                    .or(comms_dev)
+                    .ok_or_else(|| "No active render device".to_string())?;
+                let info = inspect_endpoint(&dev).unwrap_or(EndpointInfo {
+                    id: String::new(),
+                    name: String::new(),
+                    container_id: String::new(),
+                    enumerator: String::new(),
+                    form_factor: 0,
+                });
+                (info, dev, "console-fallback")
+            } else if let Some((picked, reason)) = pick_render_target(
+                cap_info.as_ref(),
+                console_info.as_ref(),
+                comms_info.as_ref(),
+                &infos,
+            ) {
+                let dev = active_renders
+                    .iter()
+                    .find(|(info, _)| info.id == picked.id)
+                    .map(|(_, d)| d.clone())
+                    .or_else(|| {
+                        console_info
+                            .as_ref()
+                            .filter(|c| c.id == picked.id)
+                            .and_then(|_| console_dev.clone())
+                    })
+                    .or_else(|| {
+                        comms_info
+                            .as_ref()
+                            .filter(|c| c.id == picked.id)
+                            .and_then(|_| comms_dev.clone())
+                    })
+                    .ok_or_else(|| "Matched audio device unavailable".to_string())?;
+                (picked.clone(), dev, reason)
+            } else {
+                return Err("No audio output device available".to_string());
             };
-            while let Some((hdr, _)) = q.front() {
-                let hdr_ptr: *const WAVEHDR = &**hdr;
-                let done = unsafe {
-                    (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE)
-                        != 0
-                };
-                if !done {
-                    break;
+
+            let client: IAudioClient = chosen_dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("WASAPI activate ({:#x})", e.code().0 as u32))?;
+
+            if reason != "console" {
+                if let Ok(client2) = client.cast::<IAudioClient2>() {
+                    let props = AudioClientProperties {
+                        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                        bIsOffload: BOOL(0),
+                        eCategory: AudioCategory_Communications,
+                        Options: AUDCLNT_STREAMOPTIONS_NONE,
+                    };
+                    let _ = client2.SetClientProperties(&props);
                 }
-                if let Some((mut h, _)) = q.pop_front() {
-                    unsafe {
-                        waveOutUnprepareHeader(
-                            dev,
-                            h.as_mut(),
-                            std::mem::size_of::<WAVEHDR>() as u32,
-                        );
+            }
+
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM_U16,
+                nChannels: OUT_CHANNELS,
+                nSamplesPerSec: sample_rate,
+                nAvgBytesPerSec: sample_rate
+                    * (OUT_CHANNELS as u32)
+                    * (OUT_BITS_PER_SAMPLE as u32 / 8),
+                nBlockAlign: OUT_CHANNELS * (OUT_BITS_PER_SAMPLE / 8),
+                wBitsPerSample: OUT_BITS_PER_SAMPLE,
+                cbSize: 0,
+            };
+
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    WASAPI_BUFFER_HNS,
+                    0,
+                    &wfx,
+                    None,
+                )
+                .map_err(|e| format!("WASAPI init ({:#x})", e.code().0 as u32))?;
+
+            // Opt out of Windows Communications Ducking so mic capture never mutes Live Talk output.
+            if let Ok(ctl) = client.GetService::<IAudioSessionControl>() {
+                if let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() {
+                    let _ = ctl2.SetDuckingPreference(BOOL(1));
+                }
+            }
+
+            let volume = client.GetService::<ISimpleAudioVolume>().ok();
+            let buffer_frames = client
+                .GetBufferSize()
+                .map_err(|e| format!("WASAPI buffer ({:#x})", e.code().0 as u32))?;
+            let render: IAudioRenderClient = client
+                .GetService()
+                .map_err(|e| format!("WASAPI render ({:#x})", e.code().0 as u32))?;
+
+            let (muted, vol_lvl) = volume
+                .as_ref()
+                .map(|v| {
+                    (
+                        v.GetMute().ok().map(|b| b.as_bool()),
+                        v.GetMasterVolume().ok(),
+                    )
+                })
+                .unwrap_or((None, None));
+
+            update_diag(|d| {
+                d.backend = "wasapi".to_string();
+                d.selection_reason = reason.to_string();
+                d.capture_device = cap_info.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+                d.render_device = chosen_info.name.clone();
+                d.sample_rate = sample_rate;
+                d.session_muted = muted;
+                d.session_volume = vol_lvl;
+                d.last_error = None;
+            });
+
+            Ok(Self {
+                client,
+                render,
+                volume,
+                buffer_frames,
+                sample_rate,
+                started: false,
+            })
+        }
+    }
+
+    unsafe fn is_session_muted(&self) -> bool {
+        let Some(vol) = self.volume.as_ref() else {
+            return false;
+        };
+        unsafe {
+            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let level = vol.GetMasterVolume().unwrap_or(1.0);
+            update_diag(|d| {
+                d.session_muted = Some(muted);
+                d.session_volume = Some(level);
+            });
+            muted || level <= 0.001
+        }
+    }
+
+    unsafe fn write_from_queue(
+        &mut self,
+        queue: &mut VecDeque<u8>,
+        fade_in_needed: &mut bool,
+    ) -> Result<bool, windows::core::Error> {
+        unsafe {
+            let padding = self.client.GetCurrentPadding()?;
+            let avail_frames = self.buffer_frames.saturating_sub(padding) as usize;
+            let queued_frames = queue.len() / 2;
+            let write_frames = avail_frames.min(queued_frames);
+            if write_frames > 0 {
+                let write_bytes = write_frames * 2;
+                let mut temp = Vec::with_capacity(write_bytes);
+                for _ in 0..write_bytes {
+                    if let Some(b) = queue.pop_front() {
+                        temp.push(b);
                     }
                 }
+                if *fade_in_needed {
+                    apply_fade_in_i16(&mut temp, FADE_SAMPLES);
+                    *fade_in_needed = false;
+                }
+                let dst = self.render.GetBuffer(write_frames as u32)?;
+                std::ptr::copy_nonoverlapping(temp.as_ptr(), dst, write_bytes);
+                self.render.ReleaseBuffer(write_frames as u32, 0)?;
+                if !self.started {
+                    self.client.Start()?;
+                    self.started = true;
+                }
+                return Ok(true);
             }
-            let active = !q.is_empty();
-            let was_active = PLAYBACK_ACTIVE.swap(active, Ordering::AcqRel);
-            if was_active && !active {
-                PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+            Ok(padding > 0)
+        }
+    }
+
+    unsafe fn flush(&mut self) {
+        unsafe {
+            if self.started {
+                let _ = self.client.Stop();
+                self.started = false;
             }
+            let _ = self.client.Reset();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WasapiOutput {
+    fn drop(&mut self) {
+        unsafe {
+            if self.started {
+                let _ = self.client.Stop();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinMmFallback {
+    hwo: windows_sys::Win32::Media::Audio::HWAVEOUT,
+    in_flight: VecDeque<(
+        Box<windows_sys::Win32::Media::Audio::WAVEHDR>,
+        Box<[u8]>,
+    )>,
+    sample_rate: u32,
+}
+
+#[cfg(windows)]
+impl WinMmFallback {
+    unsafe fn open(sample_rate: u32) -> Result<Self, String> {
+        use windows_sys::Win32::Media::Audio::{waveOutOpen, HWAVEOUT, WAVEFORMATEX};
+
+        const WAVE_MAPPER: u32 = u32::MAX;
+        const WAVE_FORMAT_PCM: u16 = 1;
+        const CALLBACK_NULL: u32 = 0;
+
+        let fmt = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM,
+            nChannels: OUT_CHANNELS,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate * (OUT_CHANNELS as u32) * (OUT_BITS_PER_SAMPLE as u32 / 8),
+            nBlockAlign: OUT_CHANNELS * (OUT_BITS_PER_SAMPLE / 8),
+            wBitsPerSample: OUT_BITS_PER_SAMPLE,
+            cbSize: 0,
         };
-
-    // Open lazily on first PCM chunk so waveOut binds after waveInOpen/HFP switches settle.
-    let mut hwo: Option<HWAVEOUT> = None;
-    let mut in_flight: VecDeque<(Box<WAVEHDR>, Box<[u8]>)> = VecDeque::new();
-    let mut carry: Option<u8> = None;
-    let mut last_reported_err: u32 = 0;
-    PLAYBACK_ACTIVE.store(false, Ordering::Release);
-
-    loop {
-        let timeout = if in_flight.is_empty() {
-            Duration::from_millis(60)
+        let mut hwo: HWAVEOUT = std::ptr::null_mut();
+        let rc = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
+        if rc == 0 && !hwo.is_null() {
+            update_diag(|d| {
+                d.backend = "winmm-fallback".to_string();
+                d.selection_reason = "winmm".to_string();
+                d.sample_rate = sample_rate;
+                d.last_error = None;
+            });
+            Ok(Self {
+                hwo,
+                in_flight: VecDeque::new(),
+                sample_rate,
+            })
         } else {
-            Duration::from_millis(12)
-        };
-        match rx.recv_timeout(timeout) {
-            Ok(AudioOutCmd::Pcm(raw_pcm)) => {
-                reclaim_done(hwo, &mut in_flight);
-                if raw_pcm.is_empty() {
-                    continue;
-                }
-                // Maintain strict 2-byte alignment for 16-bit PCM frames across chunks.
-                let mut pcm = if let Some(prev) = carry.take() {
-                    let mut v = Vec::with_capacity(raw_pcm.len() + 1);
-                    v.push(prev);
-                    v.extend_from_slice(&raw_pcm);
-                    v
-                } else {
-                    raw_pcm
-                };
-                if pcm.len() % 2 != 0 {
-                    carry = pcm.pop();
-                }
-                if pcm.is_empty() {
-                    continue;
-                }
+            Err(format!("WinMM open ({})", rc))
+        }
+    }
 
-                let mut last_err: u32 = 0;
-                let mut queued = false;
-                for attempt in 0..2 {
-                    if hwo.is_none() {
-                        match open_device() {
-                            Ok(dev) => hwo = Some(dev),
-                            Err(rc) => {
-                                last_err = rc;
-                                if attempt == 0 {
-                                    sound::release_device();
-                                    thread::sleep(Duration::from_millis(40));
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let Some(dev) = hwo else {
-                        break;
-                    };
+    unsafe fn reclaim(&mut self) {
+        use windows_sys::Win32::Media::Audio::{waveOutUnprepareHeader, WAVEHDR};
+        const WHDR_DONE: u32 = 0x0000_0001;
 
-                    let mut boxed_buf = pcm.clone().into_boxed_slice();
-                    let mut hdr: WAVEHDR = unsafe { std::mem::zeroed() };
-                    hdr.lpData = boxed_buf.as_mut_ptr();
-                    hdr.dwBufferLength = boxed_buf.len() as u32;
-                    let mut boxed_hdr = Box::new(hdr);
-
-                    let prep_rc = unsafe {
-                        waveOutPrepareHeader(
-                            dev,
-                            boxed_hdr.as_mut(),
-                            std::mem::size_of::<WAVEHDR>() as u32,
-                        )
-                    };
-                    if prep_rc == 0 {
-                        let write_rc = unsafe {
-                            waveOutWrite(
-                                dev,
-                                boxed_hdr.as_mut(),
-                                std::mem::size_of::<WAVEHDR>() as u32,
-                            )
-                        };
-                        if write_rc == 0 {
-                            PLAYBACK_ACTIVE.store(true, Ordering::Release);
-                            in_flight.push_back((boxed_hdr, boxed_buf));
-                            last_reported_err = 0;
-                            queued = true;
-                            break;
-                        }
-                        last_err = write_rc;
-                        unsafe {
-                            waveOutUnprepareHeader(
-                                dev,
-                                boxed_hdr.as_mut(),
-                                std::mem::size_of::<WAVEHDR>() as u32,
-                            );
-                        }
-                    } else {
-                        last_err = prep_rc;
-                    }
-
-                    // Device handle likely went stale (headset/profile switch); reopen once.
-                    close_device(&mut hwo, &mut in_flight);
-                }
-
-                if !queued && last_err != 0 && last_err != last_reported_err && is_gen_current(session_id)
-                {
-                    last_reported_err = last_err;
-                    suggest::show_live_pill(
-                        &format!("Live · Audio err ({})", last_err),
-                        SCREEN_ON.load(Ordering::Acquire),
-                        SCREEN_TARGET_HWND.load(Ordering::Acquire),
-                        0,
-                    );
-                }
-            }
-            Ok(AudioOutCmd::Flush) => {
-                carry = None;
-                if let Some(dev) = hwo {
-                    unsafe {
-                        waveOutReset(dev);
-                        while let Some((mut h, _)) = in_flight.pop_front() {
-                            waveOutUnprepareHeader(
-                                dev,
-                                h.as_mut(),
-                                std::mem::size_of::<WAVEHDR>() as u32,
-                            );
-                        }
-                    }
-                }
-                PLAYBACK_ACTIVE.store(false, Ordering::Release);
-                PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
-            }
-            Ok(AudioOutCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+        while let Some((hdr, _)) = self.in_flight.front() {
+            let hdr_ptr: *const WAVEHDR = &**hdr;
+            let done = unsafe {
+                (std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
+            };
+            if !done {
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                reclaim_done(hwo, &mut in_flight);
+            if let Some((mut h, _)) = self.in_flight.pop_front() {
+                unsafe {
+                    waveOutUnprepareHeader(
+                        self.hwo,
+                        h.as_mut(),
+                        std::mem::size_of::<WAVEHDR>() as u32,
+                    );
+                }
             }
         }
     }
 
-    close_device(&mut hwo, &mut in_flight);
+    unsafe fn write_from_queue(
+        &mut self,
+        queue: &mut VecDeque<u8>,
+        fade_in_needed: &mut bool,
+    ) -> Result<bool, u32> {
+        use windows_sys::Win32::Media::Audio::{waveOutPrepareHeader, waveOutWrite, WAVEHDR};
+
+        unsafe {
+            self.reclaim();
+            let avail = queue.len() & !1;
+            if avail > 0 {
+                let take = avail.min(19_200);
+                let mut buf = Vec::with_capacity(take);
+                for _ in 0..take {
+                    if let Some(b) = queue.pop_front() {
+                        buf.push(b);
+                    }
+                }
+                if *fade_in_needed {
+                    apply_fade_in_i16(&mut buf, FADE_SAMPLES);
+                    *fade_in_needed = false;
+                }
+                let mut boxed_buf = buf.into_boxed_slice();
+                let mut hdr: WAVEHDR = std::mem::zeroed();
+                hdr.lpData = boxed_buf.as_mut_ptr();
+                hdr.dwBufferLength = boxed_buf.len() as u32;
+                let mut boxed_hdr = Box::new(hdr);
+                let prep = waveOutPrepareHeader(
+                    self.hwo,
+                    boxed_hdr.as_mut(),
+                    std::mem::size_of::<WAVEHDR>() as u32,
+                );
+                if prep != 0 {
+                    return Err(prep);
+                }
+                let wr = waveOutWrite(
+                    self.hwo,
+                    boxed_hdr.as_mut(),
+                    std::mem::size_of::<WAVEHDR>() as u32,
+                );
+                if wr != 0 {
+                    windows_sys::Win32::Media::Audio::waveOutUnprepareHeader(
+                        self.hwo,
+                        boxed_hdr.as_mut(),
+                        std::mem::size_of::<WAVEHDR>() as u32,
+                    );
+                    return Err(wr);
+                }
+                self.in_flight.push_back((boxed_hdr, boxed_buf));
+                return Ok(true);
+            }
+            Ok(!self.in_flight.is_empty())
+        }
+    }
+
+    unsafe fn flush(&mut self) {
+        use windows_sys::Win32::Media::Audio::{waveOutReset, waveOutUnprepareHeader, WAVEHDR};
+
+        unsafe {
+            waveOutReset(self.hwo);
+            while let Some((mut h, _)) = self.in_flight.pop_front() {
+                waveOutUnprepareHeader(
+                    self.hwo,
+                    h.as_mut(),
+                    std::mem::size_of::<WAVEHDR>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinMmFallback {
+    fn drop(&mut self) {
+        unsafe {
+            self.flush();
+            windows_sys::Win32::Media::Audio::waveOutClose(self.hwo);
+        }
+    }
+}
+
+#[cfg(windows)]
+enum AudioBackend {
+    Wasapi(WasapiOutput),
+    WinMm(WinMmFallback),
+}
+
+#[cfg(windows)]
+impl AudioBackend {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            AudioBackend::Wasapi(w) => w.sample_rate,
+            AudioBackend::WinMm(m) => m.sample_rate,
+        }
+    }
+
+    unsafe fn flush(&mut self) {
+        match self {
+            AudioBackend::Wasapi(w) => unsafe { w.flush() },
+            AudioBackend::WinMm(m) => unsafe { m.flush() },
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_recoverable_wasapi_err(err: &windows::core::Error) -> bool {
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    };
+    let c = err.code();
+    c == AUDCLNT_E_DEVICE_INVALIDATED
+        || c == AUDCLNT_E_SERVICE_NOT_RUNNING
+        || c == AUDCLNT_E_DEVICE_IN_USE
+}
+
+#[cfg(windows)]
+fn open_best_backend(sample_rate: u32) -> Result<AudioBackend, String> {
+    if let Ok(w) = unsafe { WasapiOutput::open(sample_rate, false) } {
+        return Ok(AudioBackend::Wasapi(w));
+    }
+    if let Ok(w) = unsafe { WasapiOutput::open(sample_rate, true) } {
+        return Ok(AudioBackend::Wasapi(w));
+    }
+    unsafe { WinMmFallback::open(sample_rate) }.map(AudioBackend::WinMm)
+}
+
+#[cfg(windows)]
+fn run_audio_player(rx: mpsc::Receiver<AudioOutCmd>, session_id: u64) {
+    let _com = ComGuard::init_mta();
+    let mut backend: Option<AudioBackend> = None;
+    let mut queue: VecDeque<u8> = VecDeque::with_capacity(32 * 1024);
+    let mut carry: Option<u8> = None;
+    let mut active_rate: u32 = OUT_SAMPLE_RATE;
+    let mut prebuffering = true;
+    let mut fade_in_needed = true;
+    let mut recoveries: u32 = 0;
+    let mut muted_warned = false;
+    let mut last_err_shown = String::new();
+    PLAYBACK_ACTIVE.store(false, Ordering::Release);
+
+    let mark_drained = || {
+        let was_active = PLAYBACK_ACTIVE.swap(false, Ordering::AcqRel);
+        if was_active {
+            PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+        }
+        if TURN_COMPLETE_STATE.load(Ordering::Acquire) && SPEAKING_STATE.swap(false, Ordering::AcqRel)
+        {
+            if is_gen_current(session_id) {
+                refresh_pill(
+                    SCREEN_ON.load(Ordering::Acquire),
+                    PillPhase::Listening,
+                    SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                );
+            }
+        }
+    };
+
+    loop {
+        if AUDIO_STOP_PENDING.load(Ordering::Acquire) || !is_gen_current(session_id) {
+            break;
+        }
+        if AUDIO_FLUSH_PENDING.swap(false, Ordering::AcqRel) {
+            queue.clear();
+            carry = None;
+            prebuffering = true;
+            fade_in_needed = true;
+            if let Some(b) = backend.as_mut() {
+                unsafe { b.flush() };
+            }
+            PLAYBACK_ACTIVE.store(false, Ordering::Release);
+            PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+            update_diag(|d| d.flush_count += 1);
+        }
+
+        let timeout = if queue.is_empty() && !PLAYBACK_ACTIVE.load(Ordering::Acquire) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(12)
+        };
+
+        let mut handle_cmd = |cmd: AudioOutCmd| -> bool {
+            match cmd {
+                AudioOutCmd::Pcm { rate, pcm } => {
+                    if rate != active_rate {
+                        active_rate = rate;
+                        backend = None;
+                    }
+                    let mut aligned = if let Some(prev) = carry.take() {
+                        let mut v = Vec::with_capacity(pcm.len() + 1);
+                        v.push(prev);
+                        v.extend_from_slice(&pcm);
+                        v
+                    } else {
+                        pcm
+                    };
+                    if aligned.len() % 2 != 0 {
+                        carry = aligned.pop();
+                    }
+                    let dropped = push_capped_pcm(&mut queue, &aligned, MAX_AUDIO_QUEUE_BYTES);
+                    if dropped > 0 {
+                        update_diag(|d| d.dropped_bytes += dropped as u64);
+                    }
+                    true
+                }
+                AudioOutCmd::Cue(pcm) => {
+                    // Only play cues when idle so mid-call chimes never clip Gemini's voice.
+                    if queue.is_empty() && !SPEAKING_STATE.load(Ordering::Acquire) {
+                        if active_rate != OUT_SAMPLE_RATE {
+                            active_rate = OUT_SAMPLE_RATE;
+                            backend = None;
+                        }
+                        let _ = push_capped_pcm(&mut queue, &pcm, MAX_AUDIO_QUEUE_BYTES);
+                        prebuffering = false;
+                        fade_in_needed = false;
+                    }
+                    true
+                }
+                AudioOutCmd::TurnComplete => {
+                    prebuffering = false;
+                    true
+                }
+                AudioOutCmd::Flush => {
+                    AUDIO_FLUSH_PENDING.store(false, Ordering::Release);
+                    queue.clear();
+                    carry = None;
+                    prebuffering = true;
+                    fade_in_needed = true;
+                    if let Some(b) = backend.as_mut() {
+                        unsafe { b.flush() };
+                    }
+                    PLAYBACK_ACTIVE.store(false, Ordering::Release);
+                    PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
+                    update_diag(|d| d.flush_count += 1);
+                    true
+                }
+                AudioOutCmd::Stop => false,
+            }
+        };
+
+        match rx.recv_timeout(timeout) {
+            Ok(cmd) => {
+                if !handle_cmd(cmd) {
+                    break;
+                }
+                while let Ok(more) = rx.try_recv() {
+                    if !handle_cmd(more) {
+                        return;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let prebuffer_bytes = ((active_rate as usize * 2) * TURN_PREBUFFER_MS) / 1000;
+        if prebuffering
+            && !TURN_COMPLETE_STATE.load(Ordering::Acquire)
+            && queue.len() < prebuffer_bytes
+        {
+            if !PLAYBACK_ACTIVE.load(Ordering::Acquire) {
+                continue;
+            }
+        } else if !queue.is_empty() {
+            prebuffering = false;
+        }
+
+        if queue.is_empty() && backend.is_none() {
+            mark_drained();
+            continue;
+        }
+
+        if backend.is_none() && !queue.is_empty() {
+            match open_best_backend(active_rate) {
+                Ok(b) => {
+                    if let AudioBackend::Wasapi(ref w) = b {
+                        if !muted_warned && unsafe { w.is_session_muted() } && is_gen_current(session_id)
+                        {
+                            muted_warned = true;
+                            suggest::show_live_pill(
+                                "Live · App muted in Windows",
+                                SCREEN_ON.load(Ordering::Acquire),
+                                SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                                0,
+                            );
+                        }
+                    }
+                    backend = Some(b);
+                    recoveries = 0;
+                    last_err_shown.clear();
+                }
+                Err(err) => {
+                    update_diag(|d| d.last_error = Some(err.clone()));
+                    if err != last_err_shown && is_gen_current(session_id) {
+                        last_err_shown = err.clone();
+                        suggest::show_live_pill(
+                            &format!("Live · {}", err),
+                            SCREEN_ON.load(Ordering::Acquire),
+                            SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                            0,
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                    continue;
+                }
+            }
+        }
+
+        if let Some(b) = backend.as_mut() {
+            if b.sample_rate() != active_rate {
+                backend = None;
+                continue;
+            }
+            let step_res: Result<bool, Option<String>> = match b {
+                AudioBackend::Wasapi(w) => match unsafe { w.write_from_queue(&mut queue, &mut fade_in_needed) } {
+                    Ok(active) => Ok(active),
+                    Err(e) if is_recoverable_wasapi_err(&e) && recoveries < MAX_AUDIO_RECOVERIES => {
+                        recoveries += 1;
+                        update_diag(|d| d.device_invalidated_count += 1);
+                        Err(None)
+                    }
+                    Err(e) => Err(Some(format!("Audio err ({:#x})", e.code().0 as u32))),
+                },
+                AudioBackend::WinMm(m) => match unsafe { m.write_from_queue(&mut queue, &mut fade_in_needed) } {
+                    Ok(active) => Ok(active),
+                    Err(rc) => Err(Some(format!("Audio err ({})", rc))),
+                },
+            };
+
+            match step_res {
+                Ok(true) => {
+                    PLAYBACK_ACTIVE.store(true, Ordering::Release);
+                }
+                Ok(false) => {
+                    if queue.is_empty() {
+                        prebuffering = true;
+                        fade_in_needed = true;
+                        mark_drained();
+                    }
+                }
+                Err(None) => {
+                    backend = None;
+                    fade_in_needed = true;
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(Some(msg)) => {
+                    backend = None;
+                    fade_in_needed = true;
+                    update_diag(|d| d.last_error = Some(msg.clone()));
+                    if msg != last_err_shown && is_gen_current(session_id) {
+                        last_err_shown = msg.clone();
+                        suggest::show_live_pill(
+                            &format!("Live · {}", msg),
+                            SCREEN_ON.load(Ordering::Acquire),
+                            SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    PLAYBACK_ACTIVE.store(false, Ordering::Release);
+    PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
 }
 
 #[cfg(windows)]
@@ -2516,4 +3351,60 @@ pub fn preview_voice_sync(voice_override: Option<&str>) -> Result<(String, bool)
 #[cfg(not(windows))]
 pub fn preview_voice_sync(_voice_override: Option<&str>) -> Result<(String, bool), String> {
     Err("Voice preview requires Windows.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(id: &str, container: &str, enumerator: &str) -> EndpointInfo {
+        EndpointInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            container_id: container.to_string(),
+            enumerator: enumerator.to_string(),
+            form_factor: 0,
+        }
+    }
+
+    #[test]
+    fn parses_valid_pcm_rates_only() {
+        assert_eq!(parse_pcm_rate("audio/pcm;rate=24000"), 24_000);
+        assert_eq!(parse_pcm_rate("audio/pcm; rate=16000"), 16_000);
+        assert_eq!(parse_pcm_rate("audio/pcm;rate=999999"), OUT_SAMPLE_RATE);
+        assert_eq!(parse_pcm_rate("audio/pcm"), OUT_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn bt_hfp_capture_prefers_matching_hfp_render_even_when_comms_wrong() {
+        let cap = ep("bt-mic", "{BT1}", "BTHHFENUM");
+        let a2dp = ep("bt-stereo", "{BT1}", "BTHENUM");
+        let hfp = ep("bt-hfp", "{BT1}", "BTHHFENUM");
+        let hdmi = ep("hdmi-mon", "{HDMI}", "HDAUDIO");
+        let renders = vec![a2dp.clone(), hfp.clone(), hdmi.clone()];
+        let picked = pick_render_target(Some(&cap), Some(&a2dp), Some(&hdmi), &renders);
+        assert_eq!(picked, Some((&hfp, "hfp-match")));
+    }
+
+    #[test]
+    fn separate_usb_mic_preserves_bt_a2dp_console_stereo() {
+        let cap = ep("usb-mic", "{USB1}", "USB");
+        let a2dp = ep("bt-stereo", "{BT1}", "BTHENUM");
+        let hfp = ep("bt-hfp", "{BT1}", "BTHHFENUM");
+        let renders = vec![a2dp.clone(), hfp.clone()];
+        let picked = pick_render_target(Some(&cap), Some(&a2dp), Some(&hfp), &renders);
+        assert_eq!(picked, Some((&a2dp, "console")));
+    }
+
+    #[test]
+    fn capped_pcm_queue_enforces_limit_and_alignment() {
+        let mut q = VecDeque::new();
+        let dropped = push_capped_pcm(&mut q, &[1u8; 10], 6);
+        assert_eq!(q.len(), 6);
+        assert_eq!(dropped, 4);
+        let mut fade = vec![0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40];
+        apply_fade_in_i16(&mut fade, 4);
+        assert_eq!(i16::from_le_bytes([fade[0], fade[1]]), 0);
+        assert!(i16::from_le_bytes([fade[6], fade[7]]) > 0);
+    }
 }

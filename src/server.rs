@@ -120,21 +120,20 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         let is_authed = s.is_valid_token(auth_header.as_deref());
         let mut upd = crate::updater::status_json();
         attach_last_update(&mut upd, &s.settings);
-        let _ = send_json(
-            req,
-            200,
-            &origin,
-            Some(json!({
-                "apiVersion": "1.0",
-                "daemonVersion": env!("CARGO_PKG_VERSION"),
-                "hookActive": !s.settings.paused,
-                "paused": s.settings.paused,
-                "requiresPairing": s.tokens.is_empty() || !is_authed,
-                "versionMismatch": false,
-                "elevatedHint": false,
-                "update": upd
-            })),
-        );
+        let mut payload = json!({
+            "apiVersion": "1.0",
+            "daemonVersion": env!("CARGO_PKG_VERSION"),
+            "hookActive": !s.settings.paused,
+            "paused": s.settings.paused,
+            "requiresPairing": s.tokens.is_empty() || !is_authed,
+            "versionMismatch": false,
+            "elevatedHint": false,
+            "update": upd
+        });
+        if is_authed {
+            payload["liveAudio"] = crate::live_chat::diagnostics_json();
+        }
+        let _ = send_json(req, 200, &origin, Some(payload));
         return;
     }
 
@@ -1269,6 +1268,16 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         };
         crate::sound::preview(cue);
         let _ = send_json(req, 200, &origin, Some(json!({ "ok": true })));
+        return;
+    }
+
+    if path == "/api/live/diagnostics" && *req.method() == Method::Get {
+        let _ = send_json(
+            req,
+            200,
+            &origin,
+            Some(crate::live_chat::diagnostics_json()),
+        );
         return;
     }
 

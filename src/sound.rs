@@ -168,6 +168,11 @@ pub fn play(cue: Cue) {
             now + cue_duration_ms(style, cue) + BLEED_PAD_MS,
             Ordering::Release,
         );
+        if crate::live_chat::is_active() {
+            let vol = VOLUME.load(Ordering::Acquire);
+            crate::live_chat::enqueue_cue_pcm(synthesize_cue(style, vol, cue).into_vec());
+            return;
+        }
         if let Some(tx) = CUE_TX.get() {
             let _ = tx.try_send(SoundCmd::Play(cue, false));
         }
@@ -175,6 +180,32 @@ pub fn play(cue: Cue) {
     #[cfg(not(windows))]
     {
         let _ = cue;
+    }
+}
+
+pub fn cue_pcm(cue: Cue) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let scope = SCOPE.load(Ordering::Acquire);
+        let vol = VOLUME.load(Ordering::Acquire);
+        if scope == SCOPE_OFF || vol == 0 {
+            return None;
+        }
+        if scope == SCOPE_VOICE_LIVE && cue == Cue::ActionTick {
+            return None;
+        }
+        let style = STYLE.load(Ordering::Acquire);
+        let now = now_epoch_ms();
+        CUE_BLEED_UNTIL_MS.store(
+            now + cue_duration_ms(style, cue) + BLEED_PAD_MS,
+            Ordering::Release,
+        );
+        Some(synthesize_cue(style, vol, cue).into_vec())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cue;
+        None
     }
 }
 
@@ -857,7 +888,7 @@ fn run_sound_worker(rx: mpsc::Receiver<SoundCmd>) {
 
         let Some((cue, is_preview)) = next_play else {
             release_after_idle = false;
-            wait_done_then_close(&mut hwo, &mut active_buf);
+            close_device(&mut hwo, &mut active_buf);
             continue;
         };
 

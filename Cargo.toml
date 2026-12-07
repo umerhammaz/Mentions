@@ -1,6 +1,6 @@
 [package]
 name = "mentions-daemon"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 description = "Local background daemon for Mentions text expansion"
 
@@ -47,6 +47,7 @@ features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
 ]
 
 [target.'cfg(windows)'.build-dependencies]
