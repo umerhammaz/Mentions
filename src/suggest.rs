@@ -553,13 +553,15 @@ unsafe fn get_uia_ptr() -> *mut core::ffi::c_void {
         }
         let iid_uia = GUID::from_u128(0x30cbe57d_d9d0_452a_ab13_7ac5ac4825ee);
         let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hr = CoCreateInstance(
-            &CUIAutomation,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &iid_uia,
-            &mut out,
-        );
+        let hr = unsafe {
+            CoCreateInstance(
+                &CUIAutomation,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &iid_uia,
+                &mut out,
+            )
+        };
         if hr >= 0 && !out.is_null() {
             *slot = Some(UiaState { ptr: out });
             out
@@ -1077,7 +1079,7 @@ unsafe fn run_popup_loop() {
         let est_w = (((text.chars().count() as i32) * 7 + 28) * dpi) / 96;
         let width = est_w.clamp((110 * dpi) / 96, (340 * dpi) / 96);
 
-        let resolved = anchor.or_else(|| locate_caret_anchor(target_hwnd, last_click));
+        let resolved = anchor.or_else(|| unsafe { locate_caret_anchor(target_hwnd, last_click) });
         let (ax, ay_top, ay_bottom) = resolved.unwrap_or((140, 140, 160));
         let (x, y) = fit_on_monitor(ax, ay_top, ay_bottom, width, height, dpi);
 
@@ -1201,7 +1203,8 @@ unsafe fn run_popup_loop() {
                     bottom: btn_y + btn_h,
                 };
 
-                let resolved = anchor.or_else(|| locate_caret_anchor(target_hwnd, last_click));
+                let resolved =
+                    anchor.or_else(|| unsafe { locate_caret_anchor(target_hwnd, last_click) });
                 let (ax, ay_top, ay_bottom) = resolved.unwrap_or((140, 140, 160));
                 let (x, y) = fit_on_monitor(ax, ay_top, ay_bottom, width, height, dpi);
 
@@ -1915,35 +1918,39 @@ pub unsafe fn probe_focused_selection(
             ) -> i32 = com_fn(el_ptr, 10);
 
             let read_bool_prop = |prop_id: i32| -> Option<bool> {
-                let mut var: VARIANT = std::mem::zeroed();
-                if get_prop(el_ptr, prop_id, &mut var) < 0 {
-                    return None;
+                unsafe {
+                    let mut var: VARIANT = std::mem::zeroed();
+                    if get_prop(el_ptr, prop_id, &mut var) < 0 {
+                        return None;
+                    }
+                    let base = &var as *const VARIANT as *const u8;
+                    let vt = *(base as *const u16);
+                    let val = if vt == 11 {
+                        Some(*(base.add(8) as *const i16) != 0)
+                    } else {
+                        None
+                    };
+                    let _ = VariantClear(&mut var);
+                    val
                 }
-                let base = &var as *const VARIANT as *const u8;
-                let vt = *(base as *const u16);
-                let val = if vt == 11 {
-                    Some(*(base.add(8) as *const i16) != 0)
-                } else {
-                    None
-                };
-                let _ = VariantClear(&mut var);
-                val
             };
 
             let read_i32_prop = |prop_id: i32| -> Option<i32> {
-                let mut var: VARIANT = std::mem::zeroed();
-                if get_prop(el_ptr, prop_id, &mut var) < 0 {
-                    return None;
+                unsafe {
+                    let mut var: VARIANT = std::mem::zeroed();
+                    if get_prop(el_ptr, prop_id, &mut var) < 0 {
+                        return None;
+                    }
+                    let base = &var as *const VARIANT as *const u8;
+                    let vt = *(base as *const u16);
+                    let val = if vt == 3 {
+                        Some(*(base.add(8) as *const i32))
+                    } else {
+                        None
+                    };
+                    let _ = VariantClear(&mut var);
+                    val
                 }
-                let base = &var as *const VARIANT as *const u8;
-                let vt = *(base as *const u16);
-                let val = if vt == 3 {
-                    Some(*(base.add(8) as *const i32))
-                } else {
-                    None
-                };
-                let _ = VariantClear(&mut var);
-                val
             };
 
             if read_bool_prop(UIA_IS_PASSWORD_PROP) == Some(true) {

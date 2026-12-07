@@ -119,7 +119,7 @@ pub fn normalize_voice_name(raw: &str) -> Option<String> {
 
 #[cfg(windows)]
 struct StartReq {
-    gen: u64,
+    session_id: u64,
     target_hwnd: isize,
     with_screen: bool,
 }
@@ -188,7 +188,7 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
     #[cfg(windows)]
     {
         abort_voice_preview();
-        let gen = SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let session_id = SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         ACTIVE.store(true, Ordering::Release);
         SCREEN_TARGET_HWND.store(target_hwnd, Ordering::Release);
         SCREEN_ON.store(with_screen, Ordering::Release);
@@ -213,7 +213,7 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
             let (lock, cvar) = &**pair;
             if let Ok(mut slot) = lock.lock() {
                 *slot = Some(StartReq {
-                    gen,
+                    session_id,
                     target_hwnd,
                     with_screen,
                 });
@@ -285,10 +285,10 @@ pub fn copy_last_reply() {
     let screen = SCREEN_ON.load(Ordering::Acquire);
     if is_active() {
         suggest::show_live_pill("Copied last reply", screen, hwnd, 0);
-        let gen = SESSION_GEN.load(Ordering::Acquire);
+        let session_id = SESSION_GEN.load(Ordering::Acquire);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(PILL_INFO_MS as u64));
-            if SESSION_GEN.load(Ordering::Acquire) == gen && is_active() {
+            if SESSION_GEN.load(Ordering::Acquire) == session_id && is_active() {
                 refresh_pill(
                     SCREEN_ON.load(Ordering::Acquire),
                     SPEAKING_STATE.load(Ordering::Acquire),
@@ -302,8 +302,8 @@ pub fn copy_last_reply() {
 }
 
 #[cfg(windows)]
-fn is_gen_current(gen: u64) -> bool {
-    ACTIVE.load(Ordering::Acquire) && SESSION_GEN.load(Ordering::Acquire) == gen
+fn is_gen_current(session_id: u64) -> bool {
+    ACTIVE.load(Ordering::Acquire) && SESSION_GEN.load(Ordering::Acquire) == session_id
 }
 
 #[cfg(windows)]
@@ -404,7 +404,7 @@ fn run_live_worker(pair: Arc<(Mutex<Option<StartReq>>, Condvar)>) {
                 slot = cvar.wait(slot).unwrap();
             }
         };
-        if !is_gen_current(req.gen) {
+        if !is_gen_current(req.session_id) {
             continue;
         }
         run_live_session(req);
@@ -475,7 +475,7 @@ fn build_live_setup_message(
 fn connect_and_setup_once(
     api_key: &str,
     cfg: &LiveChatConfig,
-    gen: u64,
+    session_id: u64,
     resume_handle: Option<&str>,
     include_voice: bool,
 ) -> Result<Arc<WinHttpWs>, (String, bool)> {
@@ -486,7 +486,7 @@ fn connect_and_setup_once(
         LIVE_MAX_WS_MESSAGE_BYTES,
     )
     .map_err(|e| (e, false))?;
-    if !is_gen_current(gen) {
+    if !is_gen_current(session_id) {
         ws.close_clean();
         return Err(("Cancelled".to_string(), false));
     }
@@ -500,7 +500,7 @@ fn connect_and_setup_once(
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
-        if !is_gen_current(gen) {
+        if !is_gen_current(session_id) {
             ws.close_clean();
             return Err(("Cancelled".to_string(), false));
         }
@@ -525,18 +525,18 @@ fn connect_and_setup_once(
 fn connect_and_setup_live(
     api_key: &str,
     cfg: &LiveChatConfig,
-    gen: u64,
+    session_id: u64,
     resume_handle: Option<&str>,
 ) -> Result<Arc<WinHttpWs>, String> {
-    match connect_and_setup_once(api_key, cfg, gen, resume_handle, true) {
+    match connect_and_setup_once(api_key, cfg, session_id, resume_handle, true) {
         Ok(ws) => Ok(ws),
         Err((err, setup_rejected))
             if setup_rejected
                 && !cfg.voice.eq_ignore_ascii_case(DEFAULT_VOICE)
-                && is_gen_current(gen) =>
+                && is_gen_current(session_id) =>
         {
             // Self-healing fallback: retry once with default voice if a custom/deprecated voice fails.
-            match connect_and_setup_once(api_key, cfg, gen, resume_handle, false) {
+            match connect_and_setup_once(api_key, cfg, session_id, resume_handle, false) {
                 Ok(ws) => {
                     suggest::show_live_pill(
                         "Voice rejected — using Puck",
@@ -572,14 +572,19 @@ fn run_live_session(req: StartReq) {
     // Start WebSocket handshake in parallel while pausing background media and opening mic.
     let api_for_ws = api_key.clone();
     let cfg_for_ws = cfg.clone();
-    let gen = req.gen;
+    let session_id = req.session_id;
     let (ws_tx, ws_rx) = mpsc::sync_channel::<Result<Arc<WinHttpWs>, String>>(1);
     thread::spawn(move || {
-        let _ = ws_tx.send(connect_and_setup_live(&api_for_ws, &cfg_for_ws, gen, None));
+        let _ = ws_tx.send(connect_and_setup_live(
+            &api_for_ws,
+            &cfg_for_ws,
+            session_id,
+            None,
+        ));
     });
 
     let _media_guard = MediaResumeGuard::acquire(cfg.pause_media);
-    if !is_gen_current(gen) {
+    if !is_gen_current(session_id) {
         return;
     }
 
@@ -600,7 +605,7 @@ fn run_live_session(req: StartReq) {
 
     let res = unsafe {
         run_mic_and_screen_loop(
-            gen,
+            session_id,
             req.target_hwnd,
             &cfg,
             &api_key,
@@ -628,7 +633,7 @@ fn run_live_session(req: StartReq) {
     }
     let _ = playback_thread.join();
 
-    if SESSION_GEN.load(Ordering::Acquire) == gen {
+    if SESSION_GEN.load(Ordering::Acquire) == session_id {
         ACTIVE.store(false, Ordering::Release);
         SCREEN_ON.store(false, Ordering::Release);
         SCREEN_FORCE_NOW.store(false, Ordering::Release);
@@ -650,7 +655,7 @@ fn run_live_session(req: StartReq) {
 #[allow(clippy::too_many_arguments)]
 fn spawn_recv_thread(
     ws: Arc<WinHttpWs>,
-    gen: u64,
+    session_id: u64,
     audio_tx: mpsc::Sender<AudioOutCmd>,
     last_activity: Arc<AtomicU64>,
     resume_handle_slot: Arc<Mutex<Option<String>>>,
@@ -660,12 +665,12 @@ fn spawn_recv_thread(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut turn_transcript = String::new();
-        while is_gen_current(gen) {
+        while is_gen_current(session_id) {
             let raw = match ws.recv_text_or_timeout() {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
                 Err(e) => {
-                    if is_gen_current(gen) && !reconnect_requested.load(Ordering::Acquire) {
+                    if is_gen_current(session_id) && !reconnect_requested.load(Ordering::Acquire) {
                         if let Ok(mut g) = fatal_error.lock() {
                             if g.is_none() {
                                 *g = Some(e);
@@ -791,7 +796,7 @@ fn spawn_recv_thread(
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_mic_and_screen_loop(
-    gen: u64,
+    session_id: u64,
     initial_hwnd: isize,
     cfg: &LiveChatConfig,
     api_key: &str,
@@ -881,7 +886,7 @@ unsafe fn run_mic_and_screen_loop(
     let mut vault_paused = false;
     let mut loop_err: Option<String> = None;
 
-    while is_gen_current(gen) {
+    while is_gen_current(session_id) {
         if active_ws.is_none() {
             if let Some(rx) = ws_rx.as_ref() {
                 match rx.try_recv() {
@@ -891,7 +896,7 @@ unsafe fn run_mic_and_screen_loop(
                         reconnect_requested.store(false, Ordering::Release);
                         let rh = spawn_recv_thread(
                             Arc::clone(&ws),
-                            gen,
+                            session_id,
                             audio_tx.clone(),
                             Arc::clone(&last_activity),
                             Arc::clone(&resume_handle_slot),
@@ -941,7 +946,7 @@ unsafe fn run_mic_and_screen_loop(
             if let Some(rh) = recv_handle.take() {
                 let _ = rh.join();
             }
-            if reconnect_requested.swap(false, Ordering::AcqRel) && is_gen_current(gen) {
+            if reconnect_requested.swap(false, Ordering::AcqRel) && is_gen_current(session_id) {
                 let handle_opt = resume_handle_slot.lock().ok().and_then(|g| g.clone());
                 let api_c = api_key.to_string();
                 let cfg_c = cfg.clone();
@@ -950,7 +955,7 @@ unsafe fn run_mic_and_screen_loop(
                     let _ = tx.send(connect_and_setup_live(
                         &api_c,
                         &cfg_c,
-                        gen,
+                        session_id,
                         handle_opt.as_deref(),
                     ));
                 });
@@ -1163,14 +1168,16 @@ unsafe fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
     let reclaim_done = |hwo: HWAVEOUT, q: &mut VecDeque<(Box<WAVEHDR>, Box<[u8]>)>| {
         while let Some((hdr, _)) = q.front() {
             let hdr_ptr: *const WAVEHDR = &**hdr;
-            let done =
-                (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE)
-                    != 0;
+            let done = unsafe {
+                (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
+            };
             if !done {
                 break;
             }
             if let Some((mut h, _)) = q.pop_front() {
-                waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+                unsafe {
+                    waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+                }
             }
         }
         let active = !q.is_empty();

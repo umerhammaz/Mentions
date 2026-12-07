@@ -483,11 +483,14 @@ unsafe fn run_sound_worker(rx: mpsc::Receiver<(Cue, bool)>) {
     };
 
     let open_device = || -> Option<HWAVEOUT> {
-        let mut hwo: HWAVEOUT = std::ptr::null_mut();
-        if waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == 0 && !hwo.is_null() {
-            Some(hwo)
-        } else {
-            None
+        unsafe {
+            let mut hwo: HWAVEOUT = std::ptr::null_mut();
+            if waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == 0 && !hwo.is_null()
+            {
+                Some(hwo)
+            } else {
+                None
+            }
         }
     };
 
@@ -498,11 +501,17 @@ unsafe fn run_sound_worker(rx: mpsc::Receiver<(Cue, bool)>) {
 
     let close_device = |hwo: &mut Option<HWAVEOUT>, active: &mut Option<(Box<WAVEHDR>, Box<[u8]>)>| {
         if let Some(dev) = hwo.take() {
-            waveOutReset(dev);
-            if let Some((mut hdr, _)) = active.take() {
-                waveOutUnprepareHeader(dev, hdr.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+            unsafe {
+                waveOutReset(dev);
+                if let Some((mut hdr, _)) = active.take() {
+                    waveOutUnprepareHeader(
+                        dev,
+                        hdr.as_mut(),
+                        std::mem::size_of::<WAVEHDR>() as u32,
+                    );
+                }
+                waveOutClose(dev);
             }
-            waveOutClose(dev);
         }
     };
 

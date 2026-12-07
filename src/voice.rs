@@ -560,12 +560,15 @@ unsafe fn sample_audible_pids(samples: usize, gap_ms: u64) -> Vec<u32> {
             thread::sleep(Duration::from_millis(gap_ms));
         }
         for_each_wasapi_session(|pid, _, vol, meter| {
-            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(true);
-            let level = vol.GetMasterVolume().unwrap_or(0.0);
-            if muted || level <= 0.0 {
-                return;
-            }
-            let peak = meter.GetPeakValue().unwrap_or(0.0);
+            let (muted, level, peak) = unsafe {
+                let m = vol.GetMute().map(|b| b.as_bool()).unwrap_or(true);
+                let l = vol.GetMasterVolume().unwrap_or(0.0);
+                if m || l <= 0.0 {
+                    return;
+                }
+                (m, l, meter.GetPeakValue().unwrap_or(0.0))
+            };
+            let _ = (muted, level);
             let entry = peaks.entry(pid).or_insert(0.0);
             if peak > *entry {
                 *entry = peak;
@@ -588,11 +591,12 @@ unsafe fn mute_wasapi_pids(target_pids: &[u32]) -> Vec<String> {
         if !target_pids.contains(&pid) || instance_id.is_empty() {
             return;
         }
-        let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(true);
-        if !already_muted && vol.SetMute(BOOL(1), std::ptr::null()).is_ok() {
-            if !muted_ids.contains(&instance_id) {
-                muted_ids.push(instance_id);
-            }
+        let did_mute = unsafe {
+            let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(true);
+            !already_muted && vol.SetMute(BOOL(1), std::ptr::null()).is_ok()
+        };
+        if did_mute && !muted_ids.contains(&instance_id) {
+            muted_ids.push(instance_id);
         }
     });
     muted_ids
@@ -806,7 +810,9 @@ fn run_media_worker(rx: mpsc::Receiver<MediaCmd>) {
                     if !remaining.is_empty() {
                         let targets: Vec<(u32, isize)> = remaining
                             .iter()
-                            .filter_map(|&pid| find_primary_window_for_pid(pid).map(|h| (pid, h)))
+                            .filter_map(|&pid| {
+                                unsafe { find_primary_window_for_pid(pid) }.map(|h| (pid, h))
+                            })
                             .collect();
 
                         // Pass 2A: idempotent APPCOMMAND_MEDIA_PAUSE.
@@ -1180,7 +1186,7 @@ fn spawn_segment_finisher(
     thread::spawn(move || {
         let res = (|| -> Result<(String, String), String> {
             if let Some(err) = ws_err {
-                if let Some(mut ws) = ws_opt {
+                if let Some(ws) = ws_opt {
                     ws.close_clean();
                 }
                 return Err(err);
@@ -1478,14 +1484,14 @@ unsafe fn capture_and_translate_segments(
     waveInClose(hwi);
 
     if !is_job_current(job.id) {
-        if let Some(mut ws) = ws_opt {
+        if let Some(ws) = ws_opt {
             ws.close_clean();
         }
         return Ok(None);
     }
 
     if in_flight == 0 && (total_recorded_bytes < MIN_RECORD_BYTES || !seg_any_speech) {
-        if let Some(mut ws) = ws_opt {
+        if let Some(ws) = ws_opt {
             ws.close_clean();
         }
         if cfg.show_feedback {
@@ -1522,7 +1528,7 @@ unsafe fn capture_and_translate_segments(
             seg_tx.clone(),
         );
         in_flight += 1;
-    } else if let Some(mut ws) = ws_opt {
+    } else if let Some(ws) = ws_opt {
         ws.close_clean();
     }
     drop(seg_tx);

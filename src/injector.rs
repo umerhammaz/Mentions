@@ -914,33 +914,35 @@ unsafe extern "system" fn clipboard_owner_wnd_proc(
                     let Some(st) = slot.as_mut() else {
                         return;
                     };
-                    let Some(hmem) = alloc_hglobal_bytes(&st.dropfiles_bytes) else {
-                        return;
-                    };
-                    if SetClipboardData(CF_HDROP, hmem).is_null() {
-                        GlobalFree(hmem);
-                        return;
-                    }
-                    st.expected_seq = GetClipboardSequenceNumber();
-                    if !st.ctrl_v_sent {
-                        st.rendered_before_paste = true;
-                        return;
-                    }
-                    let req_hwnd = GetOpenClipboardWindow();
-                    if req_hwnd.is_null() {
-                        if is_same_target_window(st.target_hwnd) {
+                    unsafe {
+                        let Some(hmem) = alloc_hglobal_bytes(&st.dropfiles_bytes) else {
+                            return;
+                        };
+                        if SetClipboardData(CF_HDROP, hmem).is_null() {
+                            GlobalFree(hmem);
+                            return;
+                        }
+                        st.expected_seq = GetClipboardSequenceNumber();
+                        if !st.ctrl_v_sent {
+                            st.rendered_before_paste = true;
+                            return;
+                        }
+                        let req_hwnd = GetOpenClipboardWindow();
+                        if req_hwnd.is_null() {
+                            if is_same_target_window(st.target_hwnd) {
+                                st.rendered_by_target = true;
+                            } else {
+                                st.rendered_ambiguous = true;
+                            }
+                            return;
+                        }
+                        let mut req_pid: u32 = 0;
+                        GetWindowThreadProcessId(req_hwnd, &mut req_pid);
+                        if req_pid != 0 && req_pid == st.target_pid {
                             st.rendered_by_target = true;
                         } else {
                             st.rendered_ambiguous = true;
                         }
-                        return;
-                    }
-                    let mut req_pid: u32 = 0;
-                    GetWindowThreadProcessId(req_hwnd, &mut req_pid);
-                    if req_pid != 0 && req_pid == st.target_pid {
-                        st.rendered_by_target = true;
-                    } else {
-                        st.rendered_ambiguous = true;
                     }
                 });
             }
@@ -952,13 +954,15 @@ unsafe extern "system" fn clipboard_owner_wnd_proc(
                 let Some(st) = slot.as_ref() else {
                     return;
                 };
-                if OpenClipboard(hwnd) != 0 {
-                    if let Some(hmem) = alloc_hglobal_bytes(&st.dropfiles_bytes) {
-                        if SetClipboardData(CF_HDROP, hmem).is_null() {
-                            GlobalFree(hmem);
+                unsafe {
+                    if OpenClipboard(hwnd) != 0 {
+                        if let Some(hmem) = alloc_hglobal_bytes(&st.dropfiles_bytes) {
+                            if SetClipboardData(CF_HDROP, hmem).is_null() {
+                                GlobalFree(hmem);
+                            }
                         }
+                        CloseClipboard();
                     }
-                    CloseClipboard();
                 }
             });
             0
@@ -1783,26 +1787,29 @@ unsafe fn inspect_clipboard_for_paste_file(
     let snapshot = raw_utf16_bytes.map(|utf16_bytes| {
         let mut formats = vec![(CF_UNICODETEXT_FMT, utf16_bytes)];
         let mut extra_bytes = 0usize;
-        let mut fmt = EnumClipboardFormats(0);
-        while fmt != 0 {
-            if !matches!(fmt, 1 | 7 | 13) {
-                if let Some(limit) = allowed_format_limit(fmt) {
-                    let h = GetClipboardData(fmt);
-                    if !h.is_null() {
-                        let sz = GlobalSize(h);
-                        if sz > 0 && sz <= limit && extra_bytes + sz <= MAX_SNAPSHOT_TOTAL_BYTES {
-                            let p = GlobalLock(h) as *const u8;
-                            if !p.is_null() {
-                                let b = std::slice::from_raw_parts(p, sz).to_vec();
-                                GlobalUnlock(h);
-                                extra_bytes += sz;
-                                formats.push((fmt, b));
+        unsafe {
+            let mut fmt = EnumClipboardFormats(0);
+            while fmt != 0 {
+                if !matches!(fmt, 1 | 7 | 13) {
+                    if let Some(limit) = allowed_format_limit(fmt) {
+                        let h = GetClipboardData(fmt);
+                        if !h.is_null() {
+                            let sz = GlobalSize(h);
+                            if sz > 0 && sz <= limit && extra_bytes + sz <= MAX_SNAPSHOT_TOTAL_BYTES
+                            {
+                                let p = GlobalLock(h) as *const u8;
+                                if !p.is_null() {
+                                    let b = std::slice::from_raw_parts(p, sz).to_vec();
+                                    GlobalUnlock(h);
+                                    extra_bytes += sz;
+                                    formats.push((fmt, b));
+                                }
                             }
                         }
                     }
                 }
+                fmt = EnumClipboardFormats(fmt);
             }
-            fmt = EnumClipboardFormats(fmt);
         }
         ClipboardSnapshot {
             was_empty: false,
