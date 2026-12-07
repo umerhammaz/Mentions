@@ -1,0 +1,113 @@
+{
+  "v": 2,
+  "id": "zc_mxd27k9s_krgo",
+  "sid": "s_mxd0feog_inop",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796635199517,
+  "sha": "e380b4e88f2218296f3240a9b73819c423cb3ae1",
+  "branch": "main",
+  "delivery": "direct",
+  "msgSubj": "feat(sync): Synchronized 10 file(s) across 1 prompt turn(s)",
+  "msgHash": "422d7f1777fcad21",
+  "files": [
+    [
+      "Cargo.toml",
+      "m",
+      "ps",
+      1,
+      0
+    ],
+    [
+      "src/sound.rs",
+      "a",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/main.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/store.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/server.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/live_chat.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/voice.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/translate.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/injector.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/settings.js",
+      "m",
+      "ai",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 10,
+    "add": 1,
+    "mod": 9,
+    "del": 0,
+    "src": {
+      "ps": 1,
+      "ai": 9
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 0,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 11186,
+  "hash": "89d7d28cf7c5b4cc"
+}
