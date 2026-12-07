@@ -16,6 +16,8 @@ use crate::voice::{self, MediaResumeGuard, WinHttpWs};
 #[cfg(windows)]
 use serde_json::{json, Value};
 #[cfg(windows)]
+use std::cell::UnsafeCell;
+#[cfg(windows)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -30,17 +32,25 @@ pub const MIN_SCREEN_MAX_SEC: u32 = 15;
 pub const MAX_SCREEN_MAX_SEC: u32 = 300;
 
 #[cfg(windows)]
+const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
+#[cfg(windows)]
+const GEMINI_WS_PATH: &str =
+    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+#[cfg(windows)]
 const IN_SAMPLE_RATE: u32 = 16_000;
 #[cfg(windows)]
 const IN_CHANNELS: u16 = 1;
 #[cfg(windows)]
 const IN_BITS_PER_SAMPLE: u16 = 16;
 #[cfg(windows)]
-const IN_CHUNK_BYTES: usize = 1_280; // 40ms @ 16kHz 16-bit mono
+const IN_CHUNK_BYTES: usize = 3_200; // 100ms @ 16kHz 16-bit mono
 #[cfg(windows)]
-const IN_RING_BUFFERS: usize = 6;
+const IN_RING_BUFFERS: usize = 4;
 #[cfg(windows)]
-const PREBUFFER_MAX_CHUNKS: usize = 50; // 2s local pre-buffer for zero-wait start
+const PREBUFFER_MAX_CHUNKS: usize = 20; // 2s local pre-buffer for zero-wait start
+#[cfg(windows)]
+const HYBRID_VAD_SILENCE_CHUNKS: usize = 7; // ~700ms pause triggers audioStreamEnd flush
 #[cfg(windows)]
 const OUT_SAMPLE_RATE: u32 = 24_000;
 #[cfg(windows)]
@@ -48,7 +58,15 @@ const OUT_CHANNELS: u16 = 1;
 #[cfg(windows)]
 const OUT_BITS_PER_SAMPLE: u16 = 16;
 #[cfg(windows)]
-const WS_RECV_TIMEOUT_MS: i32 = 4_000;
+const HANDSHAKE_TIMEOUT_MS: u64 = 6_000;
+#[cfg(windows)]
+const SEND_TIMEOUT_MS: u64 = 5_000;
+#[cfg(windows)]
+const RECV_POLL_MS: u64 = 400;
+#[cfg(windows)]
+const RECV_FRAGMENT_TIMEOUT_MS: u64 = 6_000;
+#[cfg(windows)]
+const RECV_BUF_BYTES: usize = 8_192;
 #[cfg(windows)]
 const LIVE_MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(windows)]
@@ -60,7 +78,7 @@ const SCREEN_MAX_WIDTH: i32 = 1_024;
 #[cfg(windows)]
 const ECHO_TAIL_MS: u64 = 220;
 #[cfg(windows)]
-const PILL_ERROR_MS: u32 = 2_400;
+const PILL_ERROR_MS: u32 = 2_600;
 #[cfg(windows)]
 const PILL_INFO_MS: u32 = 1_400;
 const DEFAULT_VOICE: &str = "Puck";
@@ -121,7 +139,6 @@ pub fn normalize_voice_name(raw: &str) -> Option<String> {
 struct StartReq {
     session_id: u64,
     target_hwnd: isize,
-    with_screen: bool,
 }
 
 #[cfg(windows)]
@@ -131,11 +148,17 @@ enum AudioOutCmd {
     Stop,
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PillPhase {
+    Listening,
+    Thinking,
+    Speaking,
+}
+
 static APP_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
 #[cfg(windows)]
-static WORKER: OnceLock<Arc<(Mutex<Option<StartReq>>, Condvar)>> = OnceLock::new();
-#[cfg(windows)]
-static ACTIVE_WS: OnceLock<Mutex<Option<Arc<AtomicIsize>>>> = OnceLock::new();
+static ACTIVE_WS: OnceLock<Mutex<Option<Arc<AsyncWinHttpWs>>>> = OnceLock::new();
 #[cfg(windows)]
 static AUDIO_OUT_TX: OnceLock<Mutex<Option<mpsc::Sender<AudioOutCmd>>>> = OnceLock::new();
 #[cfg(windows)]
@@ -156,6 +179,8 @@ static SCREEN_FORCE_NOW: AtomicBool = AtomicBool::new(false);
 static SCREEN_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static SPEAKING_STATE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
+static THINKING_STATE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static PLAYBACK_END_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static PLAYBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -169,14 +194,6 @@ pub fn start_live_chat_engine(state: Arc<Mutex<AppState>>) {
         let _ = LAST_REPLY.get_or_init(|| Mutex::new(String::new()));
         let _ = PREVIEW_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
         let _ = PREVIEW_WS.get_or_init(|| Mutex::new(None));
-        let _ = WORKER.get_or_init(|| {
-            let pair = Arc::new((Mutex::new(None), Condvar::new()));
-            let worker_pair = Arc::clone(&pair);
-            thread::spawn(move || {
-                run_live_worker(worker_pair);
-            });
-            pair
-        });
     }
 }
 
@@ -194,6 +211,7 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
         SCREEN_ON.store(with_screen, Ordering::Release);
         SCREEN_FORCE_NOW.store(with_screen, Ordering::Release);
         SPEAKING_STATE.store(false, Ordering::Release);
+        THINKING_STATE.store(false, Ordering::Release);
         dispatch_audio_stop();
         spawn_abort_ws();
         sound::play(if with_screen {
@@ -209,17 +227,13 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
         };
         suggest::show_live_pill(label, with_screen, target_hwnd, 0);
 
-        if let Some(pair) = WORKER.get() {
-            let (lock, cvar) = &**pair;
-            if let Ok(mut slot) = lock.lock() {
-                *slot = Some(StartReq {
-                    session_id,
-                    target_hwnd,
-                    with_screen,
-                });
-                cvar.notify_all();
-            }
-        }
+        // Spawn an isolated per-session thread so a slow teardown can never wedge future calls.
+        thread::spawn(move || {
+            run_live_session(StartReq {
+                session_id,
+                target_hwnd,
+            });
+        });
     }
     #[cfg(not(windows))]
     {
@@ -239,6 +253,7 @@ pub fn cancel_active() {
     SPEAKING_STATE.store(false, Ordering::Release);
     #[cfg(windows)]
     {
+        THINKING_STATE.store(false, Ordering::Release);
         dispatch_audio_stop();
         spawn_abort_ws();
         if was_active {
@@ -265,8 +280,7 @@ pub fn toggle_screen_share(target_hwnd: isize) {
     #[cfg(windows)]
     {
         sound::play(if next { Cue::ScreenOn } else { Cue::ScreenOff });
-        let speaking = SPEAKING_STATE.load(Ordering::Acquire);
-        refresh_pill(next, speaking, target_hwnd);
+        refresh_pill(next, current_pill_phase(), target_hwnd);
     }
 }
 
@@ -291,7 +305,7 @@ pub fn copy_last_reply() {
             if SESSION_GEN.load(Ordering::Acquire) == session_id && is_active() {
                 refresh_pill(
                     SCREEN_ON.load(Ordering::Acquire),
-                    SPEAKING_STATE.load(Ordering::Acquire),
+                    current_pill_phase(),
                     SCREEN_TARGET_HWND.load(Ordering::Acquire),
                 );
             }
@@ -307,12 +321,25 @@ fn is_gen_current(session_id: u64) -> bool {
 }
 
 #[cfg(windows)]
-fn refresh_pill(screen_on: bool, speaking: bool, target_hwnd: isize) {
-    let label = match (screen_on, speaking) {
-        (true, true) => "Live + Screen · Speaking",
-        (true, false) => "Live + Screen · Listening",
-        (false, true) => "Live · Speaking",
-        (false, false) => "Live · Listening",
+fn current_pill_phase() -> PillPhase {
+    if SPEAKING_STATE.load(Ordering::Acquire) {
+        PillPhase::Speaking
+    } else if THINKING_STATE.load(Ordering::Acquire) {
+        PillPhase::Thinking
+    } else {
+        PillPhase::Listening
+    }
+}
+
+#[cfg(windows)]
+fn refresh_pill(screen_on: bool, phase: PillPhase, target_hwnd: isize) {
+    let label = match (screen_on, phase) {
+        (true, PillPhase::Speaking) => "Live + Screen · Speaking",
+        (true, PillPhase::Thinking) => "Live + Screen · Thinking...",
+        (true, PillPhase::Listening) => "Live + Screen · Listening",
+        (false, PillPhase::Speaking) => "Live · Speaking",
+        (false, PillPhase::Thinking) => "Live · Thinking...",
+        (false, PillPhase::Listening) => "Live · Listening",
     };
     suggest::show_live_pill(label, screen_on, target_hwnd, 0);
 }
@@ -330,12 +357,12 @@ fn dispatch_audio_stop() {
 
 #[cfg(windows)]
 fn spawn_abort_ws() {
-    let handle = ACTIVE_WS
+    let ws_opt = ACTIVE_WS
         .get()
         .and_then(|c| c.try_lock().ok().and_then(|mut g| g.take()));
-    if let Some(h) = handle {
+    if let Some(ws) = ws_opt {
         thread::spawn(move || {
-            WinHttpWs::abort_handle(&h);
+            ws.close_or_abort();
         });
     }
 }
@@ -392,22 +419,568 @@ fn now_epoch_ms() -> u64 {
 }
 
 #[cfg(windows)]
-fn run_live_worker(pair: Arc<(Mutex<Option<StartReq>>, Condvar)>) {
-    let (lock, cvar) = &*pair;
-    loop {
-        let req = {
-            let mut slot = lock.lock().unwrap();
-            loop {
-                if let Some(r) = slot.take() {
-                    break r;
-                }
-                slot = cvar.wait(slot).unwrap();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandshakePhase {
+    Init,
+    Sent,
+    Headers,
+    Failed(u32),
+}
+
+#[cfg(windows)]
+struct AsyncIoState {
+    handshake: HandshakePhase,
+    recv_in_flight: bool,
+    recv_ready: Option<(Vec<u8>, i32)>,
+    recv_err: Option<String>,
+    write_in_flight: bool,
+    write_done: bool,
+    write_err: Option<String>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+struct AsyncWsState {
+    session: AtomicIsize,
+    connect: AtomicIsize,
+    ws: AtomicIsize,
+    io: Mutex<AsyncIoState>,
+    handshake_cv: Condvar,
+    read_cv: Condvar,
+    write_cv: Condvar,
+    send_lock: Mutex<()>,
+    // Heap-pinned I/O buffers remain valid until WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING drops Arc.
+    recv_buf: UnsafeCell<Box<[u8; RECV_BUF_BYTES]>>,
+    send_buf: UnsafeCell<Vec<u8>>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for AsyncWsState {}
+#[cfg(windows)]
+unsafe impl Sync for AsyncWsState {}
+
+#[cfg(windows)]
+impl Drop for AsyncWsState {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle;
+
+        let conn = self.connect.swap(0, Ordering::AcqRel);
+        let sess = self.session.swap(0, Ordering::AcqRel);
+        unsafe {
+            if conn != 0 {
+                WinHttpCloseHandle(conn as *mut core::ffi::c_void);
             }
-        };
-        if !is_gen_current(req.session_id) {
-            continue;
+            if sess != 0 {
+                WinHttpCloseHandle(sess as *mut core::ffi::c_void);
+            }
         }
-        run_live_session(req);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn async_ws_callback(
+    _hinternet: *mut core::ffi::c_void,
+    dwcontext: usize,
+    dwinternetstatus: u32,
+    lpvstatusinformation: *const core::ffi::c_void,
+    _dwstatusinformationlength: u32,
+) {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_ASYNC_RESULT, WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE,
+        WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE,
+        WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, WINHTTP_WEB_SOCKET_STATUS,
+    };
+
+    if dwcontext == 0 {
+        return;
+    }
+
+    if dwinternetstatus == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+        // Release the handle-owned Arc reference only after WinHTTP finishes all callbacks on it.
+        let _ = unsafe { Arc::from_raw(dwcontext as *const AsyncWsState) };
+        return;
+    }
+
+    let state = unsafe { &*(dwcontext as *const AsyncWsState) };
+    match dwinternetstatus {
+        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => {
+            if let Ok(mut io) = state.io.lock() {
+                io.handshake = HandshakePhase::Sent;
+                state.handshake_cv.notify_all();
+            }
+        }
+        WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => {
+            if let Ok(mut io) = state.io.lock() {
+                io.handshake = HandshakePhase::Headers;
+                state.handshake_cv.notify_all();
+            }
+        }
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
+            if !lpvstatusinformation.is_null() {
+                let ws_status =
+                    unsafe { &*(lpvstatusinformation as *const WINHTTP_WEB_SOCKET_STATUS) };
+                let n = (ws_status.dwBytesTransferred as usize).min(RECV_BUF_BYTES);
+                let data = unsafe { (&(*state.recv_buf.get())[..n]).to_vec() };
+                if let Ok(mut io) = state.io.lock() {
+                    io.recv_in_flight = false;
+                    io.recv_ready = Some((data, ws_status.eBufferType));
+                    state.read_cv.notify_all();
+                }
+            }
+        }
+        WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE => {
+            if let Ok(mut io) = state.io.lock() {
+                io.write_in_flight = false;
+                io.write_done = true;
+                state.write_cv.notify_all();
+            }
+        }
+        WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE | WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE => {
+            if let Ok(mut io) = state.io.lock() {
+                io.closed = true;
+                io.recv_in_flight = false;
+                io.write_in_flight = false;
+                state.read_cv.notify_all();
+                state.write_cv.notify_all();
+            }
+        }
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+            let err_code = if !lpvstatusinformation.is_null() {
+                unsafe { (*(lpvstatusinformation as *const WINHTTP_ASYNC_RESULT)).dwError }
+            } else {
+                0
+            };
+            if let Ok(mut io) = state.io.lock() {
+                io.handshake = HandshakePhase::Failed(err_code);
+                io.closed = true;
+                io.recv_in_flight = false;
+                io.write_in_flight = false;
+                if io.recv_err.is_none() {
+                    io.recv_err = Some(format!("Connection error ({})", err_code));
+                }
+                if io.write_err.is_none() {
+                    io.write_err = Some(format!("Send error ({})", err_code));
+                }
+                state.handshake_cv.notify_all();
+                state.read_cv.notify_all();
+                state.write_cv.notify_all();
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+struct AsyncWinHttpWs {
+    state: Arc<AsyncWsState>,
+}
+
+#[cfg(windows)]
+impl AsyncWinHttpWs {
+    fn connect(api_key: &str, session_id: u64) -> Result<Self, String> {
+        use windows_sys::Win32::Networking::WinHttp::{
+            WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+            WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
+            WinHttpSetOption, WinHttpSetStatusCallback, WinHttpWebSocketCompleteUpgrade,
+            INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_CONTEXT_VALUE,
+            WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_QUERY_STATUS_CODE,
+        };
+
+        let ua: Vec<u16> = "Mentions/1.0\0".encode_utf16().collect();
+        let host: Vec<u16> = format!("{}\0", GEMINI_HOST).encode_utf16().collect();
+        let path: Vec<u16> = format!("{}\0", GEMINI_WS_PATH).encode_utf16().collect();
+        let verb: Vec<u16> = "GET\0".encode_utf16().collect();
+        let header: Vec<u16> = format!("x-goog-api-key: {}\r\n\0", api_key)
+            .encode_utf16()
+            .collect();
+
+        let (session, connect, req) = unsafe {
+            let session = WinHttpOpen(
+                ua.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_ASYNC,
+            );
+            if session.is_null() {
+                return Err("WinHTTP async init failed".to_string());
+            }
+            let connect = WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+            if connect.is_null() {
+                WinHttpCloseHandle(session);
+                return Err("Could not reach Gemini host".to_string());
+            }
+            let req = WinHttpOpenRequest(
+                connect,
+                verb.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if req.is_null() {
+                WinHttpCloseHandle(connect);
+                WinHttpCloseHandle(session);
+                return Err("Failed to open WebSocket request".to_string());
+            }
+            (session, connect, req)
+        };
+
+        let state = Arc::new(AsyncWsState {
+            session: AtomicIsize::new(session as isize),
+            connect: AtomicIsize::new(connect as isize),
+            ws: AtomicIsize::new(0),
+            io: Mutex::new(AsyncIoState {
+                handshake: HandshakePhase::Init,
+                recv_in_flight: false,
+                recv_ready: None,
+                recv_err: None,
+                write_in_flight: false,
+                write_done: false,
+                write_err: None,
+                closed: false,
+            }),
+            handshake_cv: Condvar::new(),
+            read_cv: Condvar::new(),
+            write_cv: Condvar::new(),
+            send_lock: Mutex::new(()),
+            recv_buf: UnsafeCell::new(Box::new([0u8; RECV_BUF_BYTES])),
+            send_buf: UnsafeCell::new(Vec::new()),
+        });
+
+        let cb_flags =
+            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+
+        let req_ctx = Arc::into_raw(Arc::clone(&state)) as usize;
+        let setup_ok = unsafe {
+            let opt_ws = WinHttpSetOption(
+                req,
+                WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+                std::ptr::null(),
+                0,
+            );
+            let hdr_ok = WinHttpAddRequestHeaders(
+                req,
+                header.as_ptr(),
+                (header.len() - 1) as u32,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+            let _ = WinHttpSetStatusCallback(req, Some(async_ws_callback), cb_flags, 0);
+            let ctx_ok = WinHttpSetOption(
+                req,
+                WINHTTP_OPTION_CONTEXT_VALUE,
+                (&req_ctx as *const usize).cast(),
+                std::mem::size_of::<usize>() as u32,
+            );
+            opt_ws != 0 && hdr_ok != 0 && ctx_ok != 0
+        };
+        if !setup_ok {
+            unsafe {
+                let _ = WinHttpSetStatusCallback(req, None, 0, 0);
+                let _ = Arc::from_raw(req_ctx as *const AsyncWsState);
+                WinHttpCloseHandle(req);
+            }
+            return Err("Failed to configure async WebSocket".to_string());
+        }
+
+        // From here on, WinHttpCloseHandle(req) triggers HANDLE_CLOSING which frees req_ctx.
+        let send_ok = unsafe {
+            WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, req_ctx) != 0
+        };
+        if !send_ok {
+            unsafe { WinHttpCloseHandle(req) };
+            return Err("Network error connecting to Gemini".to_string());
+        }
+
+        if let Err(e) = Self::wait_handshake(&state, HandshakePhase::Sent, session_id) {
+            unsafe { WinHttpCloseHandle(req) };
+            return Err(e);
+        }
+
+        let recv_ok = unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0 };
+        if !recv_ok {
+            unsafe { WinHttpCloseHandle(req) };
+            return Err("No response from Gemini".to_string());
+        }
+
+        if let Err(e) = Self::wait_handshake(&state, HandshakePhase::Headers, session_id) {
+            unsafe { WinHttpCloseHandle(req) };
+            return Err(e);
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&mut status as *mut u32).cast(),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+        }
+        if status != 101 {
+            unsafe { WinHttpCloseHandle(req) };
+            return Err(match status {
+                401 | 403 => "Invalid Gemini API key".to_string(),
+                429 => "Rate limited (429) — wait a moment".to_string(),
+                _ => format!("Gemini handshake failed (HTTP {})", status),
+            });
+        }
+
+        let ws_ctx = Arc::into_raw(Arc::clone(&state)) as usize;
+        let ws = unsafe { WinHttpWebSocketCompleteUpgrade(req, ws_ctx) };
+        if ws.is_null() {
+            unsafe {
+                let _ = Arc::from_raw(ws_ctx as *const AsyncWsState);
+                WinHttpCloseHandle(req);
+            }
+            return Err("WebSocket upgrade failed".to_string());
+        }
+        unsafe {
+            let _ = WinHttpSetStatusCallback(ws, Some(async_ws_callback), cb_flags, 0);
+            WinHttpCloseHandle(req);
+        }
+
+        state.ws.store(ws as isize, Ordering::Release);
+        Ok(Self { state })
+    }
+
+    fn wait_handshake(
+        state: &AsyncWsState,
+        target: HandshakePhase,
+        session_id: u64,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
+        let mut io = state.io.lock().unwrap();
+        loop {
+            if !is_gen_current(session_id) {
+                return Err("Cancelled".to_string());
+            }
+            if io.handshake == target {
+                return Ok(());
+            }
+            if let HandshakePhase::Failed(code) = io.handshake {
+                return Err(format!("Network error ({})", code));
+            }
+            if io.closed {
+                return Err("Connection closed during handshake".to_string());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("Timed out connecting to Gemini".to_string());
+            }
+            let step = (deadline - now).min(Duration::from_millis(120));
+            let (guard, _) = state.handshake_cv.wait_timeout(io, step).unwrap();
+            io = guard;
+        }
+    }
+
+    fn send_text(&self, text: &str) -> Result<(), String> {
+        use windows_sys::Win32::Networking::WinHttp::{
+            WinHttpWebSocketSend, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+        };
+
+        let _guard = self.send_lock.lock().unwrap();
+        let raw = self.state.ws.load(Ordering::Acquire);
+        if raw == 0 {
+            return Err("WebSocket closed".to_string());
+        }
+
+        let (ptr, len) = {
+            let mut io = self.state.io.lock().unwrap();
+            if io.closed || io.write_in_flight {
+                return Err("WebSocket closed".to_string());
+            }
+            let buf = unsafe { &mut *self.state.send_buf.get() };
+            buf.clear();
+            buf.extend_from_slice(text.as_bytes());
+            io.write_in_flight = true;
+            io.write_done = false;
+            io.write_err = None;
+            (buf.as_ptr(), buf.len() as u32)
+        };
+
+        let rc = unsafe {
+            WinHttpWebSocketSend(
+                raw as *mut core::ffi::c_void,
+                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                ptr.cast(),
+                len,
+            )
+        };
+        if rc != 0 {
+            if let Ok(mut io) = self.state.io.lock() {
+                io.write_in_flight = false;
+            }
+            return Err(format!("WebSocket send failed ({})", rc));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(SEND_TIMEOUT_MS);
+        let mut io = self.state.io.lock().unwrap();
+        loop {
+            if io.write_done {
+                return Ok(());
+            }
+            if let Some(err) = io.write_err.clone() {
+                return Err(err);
+            }
+            if io.closed {
+                return Err("WebSocket closed".to_string());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(io);
+                self.close_or_abort();
+                return Err("WebSocket send timed out".to_string());
+            }
+            let step = (deadline - now).min(Duration::from_millis(120));
+            let (guard, _) = self.state.write_cv.wait_timeout(io, step).unwrap();
+            io = guard;
+        }
+    }
+
+    fn recv_text_or_timeout(&self, timeout: Duration) -> Result<Option<String>, String> {
+        use windows_sys::Win32::Networking::WinHttp::{
+            WinHttpWebSocketReceive, WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE,
+            WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+            WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE, WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE,
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+        };
+
+        let mut msg = Vec::with_capacity(4096);
+        let mut deadline = Instant::now() + timeout;
+
+        loop {
+            let need_issue = {
+                let mut io = self.state.io.lock().unwrap();
+                if io.recv_ready.is_none() && !io.recv_in_flight {
+                    if let Some(err) = io.recv_err.clone() {
+                        return Err(err);
+                    }
+                    if io.closed {
+                        return Err("Connection closed".to_string());
+                    }
+                    io.recv_in_flight = true;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if need_issue {
+                let raw = self.state.ws.load(Ordering::Acquire);
+                if raw == 0 {
+                    return Err("WebSocket closed".to_string());
+                }
+                let rc = unsafe {
+                    WinHttpWebSocketReceive(
+                        raw as *mut core::ffi::c_void,
+                        (*self.state.recv_buf.get()).as_mut_ptr().cast(),
+                        RECV_BUF_BYTES as u32,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc != 0 {
+                    if let Ok(mut io) = self.state.io.lock() {
+                        io.recv_in_flight = false;
+                    }
+                    return Err(format!("Connection closed ({})", rc));
+                }
+            }
+
+            let chunk_opt = {
+                let mut io = self.state.io.lock().unwrap();
+                loop {
+                    if let Some(item) = io.recv_ready.take() {
+                        break Some(item);
+                    }
+                    if let Some(err) = io.recv_err.clone() {
+                        return Err(err);
+                    }
+                    if io.closed {
+                        return Err("Connection closed".to_string());
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break None;
+                    }
+                    let (guard, _) = self.state.read_cv.wait_timeout(io, deadline - now).unwrap();
+                    io = guard;
+                }
+            };
+
+            let Some((data, buf_type)) = chunk_opt else {
+                if msg.is_empty() {
+                    return Ok(None);
+                }
+                return Err("Timed out reading Gemini frame".to_string());
+            };
+
+            if buf_type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
+                return Err("Gemini closed the session".to_string());
+            }
+            if msg.len() + data.len() > LIVE_MAX_WS_MESSAGE_BYTES {
+                return Err("Gemini response too large".to_string());
+            }
+            msg.extend_from_slice(&data);
+
+            if buf_type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE
+                || buf_type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
+            {
+                return String::from_utf8(msg)
+                    .map(Some)
+                    .map_err(|_| "Invalid UTF-8 frame from Gemini".to_string());
+            }
+            if buf_type != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE
+                && buf_type != WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE
+            {
+                return Err("Unexpected WebSocket frame".to_string());
+            }
+            // Extend deadline once a multi-fragment message has started arriving.
+            deadline = Instant::now() + Duration::from_millis(RECV_FRAGMENT_TIMEOUT_MS);
+        }
+    }
+
+    fn close_or_abort(&self) {
+        use windows_sys::Win32::Networking::WinHttp::{
+            WinHttpCloseHandle, WinHttpWebSocketShutdown, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
+        };
+
+        let raw = self.state.ws.swap(0, Ordering::AcqRel);
+        if let Ok(mut io) = self.state.io.lock() {
+            io.closed = true;
+            self.state.handshake_cv.notify_all();
+            self.state.read_cv.notify_all();
+            self.state.write_cv.notify_all();
+        }
+        if raw != 0 {
+            unsafe {
+                let _ = WinHttpWebSocketShutdown(
+                    raw as *mut core::ffi::c_void,
+                    WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS as u16,
+                    std::ptr::null(),
+                    0,
+                );
+                WinHttpCloseHandle(raw as *mut core::ffi::c_void);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AsyncWinHttpWs {
+    fn drop(&mut self) {
+        self.close_or_abort();
     }
 }
 
@@ -439,7 +1012,7 @@ fn build_live_setup_message(
 ) -> Value {
     let mut gen_cfg = json!({
         "responseModalities": ["AUDIO"],
-        "temperature": 0.6
+        "temperature": 0.4
     });
     if include_voice && !cfg.voice.is_empty() {
         gen_cfg["speechConfig"] = build_speech_config(&cfg.voice);
@@ -478,21 +1051,15 @@ fn connect_and_setup_once(
     session_id: u64,
     resume_handle: Option<&str>,
     include_voice: bool,
-) -> Result<Arc<WinHttpWs>, (String, bool)> {
-    let ws = WinHttpWs::connect_with_limits(
-        api_key,
-        false,
-        WS_RECV_TIMEOUT_MS,
-        LIVE_MAX_WS_MESSAGE_BYTES,
-    )
-    .map_err(|e| (e, false))?;
+) -> Result<Arc<AsyncWinHttpWs>, (String, bool)> {
+    let ws = Arc::new(AsyncWinHttpWs::connect(api_key, session_id).map_err(|e| (e, false))?);
     if !is_gen_current(session_id) {
-        ws.close_clean();
+        ws.close_or_abort();
         return Err(("Cancelled".to_string(), false));
     }
     if let Some(cell) = ACTIVE_WS.get() {
         if let Ok(mut g) = cell.lock() {
-            *g = Some(ws.ws_handle());
+            *g = Some(Arc::clone(&ws));
         }
     }
     ws.send_text(&build_live_setup_message(cfg, resume_handle, include_voice).to_string())
@@ -501,23 +1068,26 @@ fn connect_and_setup_once(
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if !is_gen_current(session_id) {
-            ws.close_clean();
+            ws.close_or_abort();
             return Err(("Cancelled".to_string(), false));
         }
-        let Some(raw) = ws.recv_text_or_timeout().map_err(|e| (e, true))? else {
+        let Some(raw) = ws
+            .recv_text_or_timeout(Duration::from_millis(RECV_POLL_MS))
+            .map_err(|e| (e, true))?
+        else {
             continue;
         };
         let val: Value = serde_json::from_str(&raw)
             .map_err(|_| ("Unexpected setup response from Gemini".to_string(), false))?;
         if val.get("setupComplete").is_some() {
-            return Ok(Arc::new(ws));
+            return Ok(ws);
         }
         if let Some(err) = voice::extract_error_message(&val) {
-            ws.close_clean();
+            ws.close_or_abort();
             return Err((err, true));
         }
     }
-    ws.close_clean();
+    ws.close_or_abort();
     Err(("Gemini Live setup timed out".to_string(), false))
 }
 
@@ -527,7 +1097,7 @@ fn connect_and_setup_live(
     cfg: &LiveChatConfig,
     session_id: u64,
     resume_handle: Option<&str>,
-) -> Result<Arc<WinHttpWs>, String> {
+) -> Result<Arc<AsyncWinHttpWs>, String> {
     match connect_and_setup_once(api_key, cfg, session_id, resume_handle, true) {
         Ok(ws) => Ok(ws),
         Err((err, setup_rejected))
@@ -569,11 +1139,11 @@ fn run_live_session(req: StartReq) {
         return;
     };
 
-    // Start WebSocket handshake in parallel while pausing background media and opening mic.
+    // Start async WebSocket handshake in parallel while pausing media and opening the microphone.
     let api_for_ws = api_key.clone();
     let cfg_for_ws = cfg.clone();
     let session_id = req.session_id;
-    let (ws_tx, ws_rx) = mpsc::sync_channel::<Result<Arc<WinHttpWs>, String>>(1);
+    let (ws_tx, ws_rx) = mpsc::sync_channel::<Result<Arc<AsyncWinHttpWs>, String>>(1);
     thread::spawn(move || {
         let _ = ws_tx.send(connect_and_setup_live(
             &api_for_ws,
@@ -594,7 +1164,7 @@ fn run_live_session(req: StartReq) {
             *g = Some(audio_tx.clone());
         }
     }
-    let playback_thread = thread::spawn(move || unsafe {
+    let playback_thread = thread::spawn(move || {
         run_waveout_player(audio_rx);
     });
 
@@ -603,31 +1173,31 @@ fn run_live_session(req: StartReq) {
     let reconnect_requested = Arc::new(AtomicBool::new(false));
     let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    let res = unsafe {
-        run_mic_and_screen_loop(
-            session_id,
-            req.target_hwnd,
-            &cfg,
-            &api_key,
-            ws_rx,
-            audio_tx.clone(),
-            Arc::clone(&last_activity),
-            Arc::clone(&resume_handle_slot),
-            Arc::clone(&reconnect_requested),
-            Arc::clone(&fatal_error),
-        )
-    };
+    let res = run_mic_and_screen_loop(
+        session_id,
+        req.target_hwnd,
+        &cfg,
+        &api_key,
+        ws_rx,
+        audio_tx.clone(),
+        Arc::clone(&last_activity),
+        Arc::clone(&resume_handle_slot),
+        Arc::clone(&reconnect_requested),
+        Arc::clone(&fatal_error),
+    );
 
     let _ = audio_tx.send(AudioOutCmd::Stop);
-    if let Some(cell) = AUDIO_OUT_TX.get() {
-        if let Ok(mut g) = cell.lock() {
-            *g = None;
+    if SESSION_GEN.load(Ordering::Acquire) == session_id {
+        if let Some(cell) = AUDIO_OUT_TX.get() {
+            if let Ok(mut g) = cell.lock() {
+                *g = None;
+            }
         }
-    }
-    if let Some(cell) = ACTIVE_WS.get() {
-        if let Ok(mut g) = cell.lock() {
-            if let Some(h) = g.take() {
-                WinHttpWs::abort_handle(&h);
+        if let Some(cell) = ACTIVE_WS.get() {
+            if let Ok(mut g) = cell.lock() {
+                if let Some(ws) = g.take() {
+                    ws.close_or_abort();
+                }
             }
         }
     }
@@ -638,6 +1208,7 @@ fn run_live_session(req: StartReq) {
         SCREEN_ON.store(false, Ordering::Release);
         SCREEN_FORCE_NOW.store(false, Ordering::Release);
         SPEAKING_STATE.store(false, Ordering::Release);
+        THINKING_STATE.store(false, Ordering::Release);
 
         let err_msg = res
             .err()
@@ -654,7 +1225,7 @@ fn run_live_session(req: StartReq) {
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn spawn_recv_thread(
-    ws: Arc<WinHttpWs>,
+    ws: Arc<AsyncWinHttpWs>,
     session_id: u64,
     audio_tx: mpsc::Sender<AudioOutCmd>,
     last_activity: Arc<AtomicU64>,
@@ -666,7 +1237,7 @@ fn spawn_recv_thread(
     thread::spawn(move || {
         let mut turn_transcript = String::new();
         while is_gen_current(session_id) {
-            let raw = match ws.recv_text_or_timeout() {
+            let raw = match ws.recv_text_or_timeout(Duration::from_millis(RECV_POLL_MS)) {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
                 Err(e) => {
@@ -715,10 +1286,11 @@ fn spawn_recv_thread(
 
             if sc.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
                 let _ = audio_tx.send(AudioOutCmd::Flush);
+                THINKING_STATE.store(false, Ordering::Release);
                 if SPEAKING_STATE.swap(false, Ordering::AcqRel) {
                     refresh_pill(
                         SCREEN_ON.load(Ordering::Acquire),
-                        false,
+                        PillPhase::Listening,
                         SCREEN_TARGET_HWND.load(Ordering::Acquire),
                     );
                 }
@@ -746,10 +1318,11 @@ fn spawn_recv_thread(
                     let pcm = base64_decode(b64);
                     if !pcm.is_empty() {
                         last_activity.store(now_epoch_ms(), Ordering::Release);
+                        THINKING_STATE.store(false, Ordering::Release);
                         if !SPEAKING_STATE.swap(true, Ordering::AcqRel) {
                             refresh_pill(
                                 SCREEN_ON.load(Ordering::Acquire),
-                                true,
+                                PillPhase::Speaking,
                                 SCREEN_TARGET_HWND.load(Ordering::Acquire),
                             );
                         }
@@ -780,10 +1353,12 @@ fn spawn_recv_thread(
                     }
                 }
                 turn_transcript.clear();
-                if SPEAKING_STATE.swap(false, Ordering::AcqRel) {
+                let was_thinking = THINKING_STATE.swap(false, Ordering::AcqRel);
+                let was_speaking = SPEAKING_STATE.swap(false, Ordering::AcqRel);
+                if was_speaking || was_thinking {
                     refresh_pill(
                         SCREEN_ON.load(Ordering::Acquire),
-                        false,
+                        PillPhase::Listening,
                         SCREEN_TARGET_HWND.load(Ordering::Acquire),
                     );
                 }
@@ -795,12 +1370,12 @@ fn spawn_recv_thread(
 
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn run_mic_and_screen_loop(
+fn run_mic_and_screen_loop(
     session_id: u64,
     initial_hwnd: isize,
     cfg: &LiveChatConfig,
     api_key: &str,
-    first_ws_rx: mpsc::Receiver<Result<Arc<WinHttpWs>, String>>,
+    first_ws_rx: mpsc::Receiver<Result<Arc<AsyncWinHttpWs>, String>>,
     audio_tx: mpsc::Sender<AudioOutCmd>,
     last_activity: Arc<AtomicU64>,
     resume_handle_slot: Arc<Mutex<Option<String>>>,
@@ -818,7 +1393,9 @@ unsafe fn run_mic_and_screen_loop(
     const WHDR_DONE: u32 = 0x0000_0001;
     const CALLBACK_NULL: u32 = 0;
 
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
 
     let fmt = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM,
@@ -831,8 +1408,9 @@ unsafe fn run_mic_and_screen_loop(
     };
 
     let mut hwi: HWAVEIN = std::ptr::null_mut();
-    if waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 || hwi.is_null() {
-        CoUninitialize();
+    let opened = unsafe { waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == 0 };
+    if !opened || hwi.is_null() {
+        unsafe { CoUninitialize() };
         return Err("No microphone available".to_string());
     }
 
@@ -841,41 +1419,49 @@ unsafe fn run_mic_and_screen_loop(
         .collect();
     let mut headers: Vec<Box<WAVEHDR>> = Vec::with_capacity(IN_RING_BUFFERS);
     for buf in &mut buffers {
-        let mut hdr: WAVEHDR = std::mem::zeroed();
+        let mut hdr: WAVEHDR = unsafe { std::mem::zeroed() };
         hdr.lpData = buf.as_mut_ptr();
         hdr.dwBufferLength = IN_CHUNK_BYTES as u32;
         let mut boxed = Box::new(hdr);
-        if waveInPrepareHeader(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) != 0
-            || waveInAddBuffer(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) != 0
-        {
+        let prep_ok = unsafe {
+            waveInPrepareHeader(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) == 0
+                && waveInAddBuffer(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) == 0
+        };
+        if !prep_ok {
+            unsafe {
+                waveInReset(hwi);
+                for h in &mut headers {
+                    waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+                }
+                waveInClose(hwi);
+                CoUninitialize();
+            }
+            return Err("Failed to start microphone".to_string());
+        }
+        headers.push(boxed);
+    }
+
+    if unsafe { waveInStart(hwi) != 0 } {
+        unsafe {
             waveInReset(hwi);
             for h in &mut headers {
                 waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
             }
             waveInClose(hwi);
             CoUninitialize();
-            return Err("Failed to start microphone".to_string());
         }
-        headers.push(boxed);
-    }
-
-    if waveInStart(hwi) != 0 {
-        waveInReset(hwi);
-        for h in &mut headers {
-            waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-        }
-        waveInClose(hwi);
-        CoUninitialize();
         return Err("Failed to start microphone".to_string());
     }
 
-    let mut ws_rx: Option<mpsc::Receiver<Result<Arc<WinHttpWs>, String>>> = Some(first_ws_rx);
-    let mut active_ws: Option<Arc<WinHttpWs>> = None;
+    let mut ws_rx: Option<mpsc::Receiver<Result<Arc<AsyncWinHttpWs>, String>>> = Some(first_ws_rx);
+    let mut active_ws: Option<Arc<AsyncWinHttpWs>> = None;
     let mut recv_done = Arc::new(AtomicBool::new(false));
     let mut recv_handle: Option<thread::JoinHandle<()>> = None;
     let mut prebuffer: VecDeque<Vec<u8>> = VecDeque::with_capacity(PREBUFFER_MAX_CHUNKS);
     let mut next_buf_idx: usize = 0;
 
+    let mut utterance_active = false;
+    let mut silence_chunks: usize = 0;
     let mut screen_started_at: Option<Instant> = if SCREEN_ON.load(Ordering::Acquire) {
         Some(Instant::now())
     } else {
@@ -914,13 +1500,13 @@ unsafe fn run_mic_and_screen_loop(
                             }
                         }
                         if loop_err.is_some() {
-                            ws.close_clean();
+                            ws.close_or_abort();
                             break;
                         }
                         active_ws = Some(ws);
                         refresh_pill(
                             SCREEN_ON.load(Ordering::Acquire),
-                            SPEAKING_STATE.load(Ordering::Acquire),
+                            current_pill_phase(),
                             SCREEN_TARGET_HWND.load(Ordering::Acquire),
                         );
                     }
@@ -941,7 +1527,7 @@ unsafe fn run_mic_and_screen_loop(
 
         if active_ws.is_some() && recv_done.load(Ordering::Acquire) {
             if let Some(ws) = active_ws.take() {
-                ws.close_clean();
+                ws.close_or_abort();
             }
             if let Some(rh) = recv_handle.take() {
                 let _ = rh.join();
@@ -985,7 +1571,7 @@ unsafe fn run_mic_and_screen_loop(
                 sound::play(Cue::ScreenOff);
                 refresh_pill(
                     false,
-                    SPEAKING_STATE.load(Ordering::Acquire),
+                    current_pill_phase(),
                     SCREEN_TARGET_HWND.load(Ordering::Acquire),
                 );
             } else if let Some(ws) = active_ws.as_ref() {
@@ -996,9 +1582,10 @@ unsafe fn run_mic_and_screen_loop(
                         .unwrap_or(true);
                 if due {
                     last_screen_sent = Some(Instant::now());
-                    let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
-                        as isize;
-                    if translate::is_password_vault_window(fg) {
+                    let fg = unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize
+                    };
+                    if unsafe { translate::is_password_vault_window(fg) } {
                         if !vault_paused {
                             vault_paused = true;
                             sound::play(Cue::Error);
@@ -1014,12 +1601,12 @@ unsafe fn run_mic_and_screen_loop(
                             vault_paused = false;
                             refresh_pill(
                                 true,
-                                SPEAKING_STATE.load(Ordering::Acquire),
+                                current_pill_phase(),
                                 SCREEN_TARGET_HWND.load(Ordering::Acquire),
                             );
                         }
                         if let Some((jpeg, hash)) =
-                            capture_active_monitor_jpeg(initial_hwnd, last_frame_hash, forced)
+                            unsafe { capture_active_monitor_jpeg(initial_hwnd, last_frame_hash, forced) }
                         {
                             last_frame_hash = hash;
                             last_activity.store(now_epoch_ms(), Ordering::Release);
@@ -1040,18 +1627,15 @@ unsafe fn run_mic_and_screen_loop(
 
         let hdr = &mut headers[next_buf_idx];
         let hdr_ptr: *const WAVEHDR = &**hdr;
-        let ready =
-            (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0;
+        let ready = unsafe {
+            (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
+        };
         std::sync::atomic::fence(Ordering::Acquire);
 
         if ready {
             let n = (hdr.dwBytesRecorded as usize).min(IN_CHUNK_BYTES);
             if n > 0 {
                 let chunk = buffers[next_buf_idx][..n].to_vec();
-                let rms = voice::pcm16_rms(&chunk);
-                if rms >= cfg.silence_rms as f32 {
-                    last_activity.store(now_epoch_ms(), Ordering::Release);
-                }
 
                 // Drop mic input during local cue chimes or (in echo-safe mode) while Gemini speaks.
                 let echo_muted = sound::is_cue_bleed_window()
@@ -1061,11 +1645,50 @@ unsafe fn run_mic_and_screen_loop(
                                 .saturating_sub(PLAYBACK_END_EPOCH_MS.load(Ordering::Acquire))
                                 < ECHO_TAIL_MS));
 
-                if !echo_muted {
+                if echo_muted {
+                    utterance_active = false;
+                    silence_chunks = 0;
+                } else {
+                    let is_speech = voice::pcm16_rms(&chunk) >= cfg.silence_rms as f32;
+                    if is_speech {
+                        last_activity.store(now_epoch_ms(), Ordering::Release);
+                        utterance_active = true;
+                        silence_chunks = 0;
+                        if THINKING_STATE.swap(false, Ordering::AcqRel)
+                            && !SPEAKING_STATE.load(Ordering::Acquire)
+                        {
+                            refresh_pill(
+                                SCREEN_ON.load(Ordering::Acquire),
+                                PillPhase::Listening,
+                                SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                            );
+                        }
+                    } else if utterance_active {
+                        silence_chunks += 1;
+                    }
+
                     if let Some(ws) = active_ws.as_ref() {
                         if let Err(e) = send_audio_chunk(ws, &chunk) {
                             loop_err = Some(e);
                             break;
+                        }
+                        // Hybrid VAD: flush end-of-speech cleanly so Gemini responds without stall.
+                        if utterance_active && silence_chunks >= HYBRID_VAD_SILENCE_CHUNKS {
+                            utterance_active = false;
+                            silence_chunks = 0;
+                            if let Err(e) = send_audio_stream_end(ws) {
+                                loop_err = Some(e);
+                                break;
+                            }
+                            if !SPEAKING_STATE.load(Ordering::Acquire)
+                                && !THINKING_STATE.swap(true, Ordering::AcqRel)
+                            {
+                                refresh_pill(
+                                    SCREEN_ON.load(Ordering::Acquire),
+                                    PillPhase::Thinking,
+                                    SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                                );
+                            }
                         }
                     } else {
                         if prebuffer.len() >= PREBUFFER_MAX_CHUNKS {
@@ -1078,27 +1701,31 @@ unsafe fn run_mic_and_screen_loop(
 
             hdr.dwFlags &= !WHDR_DONE;
             hdr.dwBytesRecorded = 0;
-            let _ = waveInAddBuffer(hwi, hdr.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+            unsafe {
+                let _ = waveInAddBuffer(hwi, hdr.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+            }
             next_buf_idx = (next_buf_idx + 1) % IN_RING_BUFFERS;
         } else {
-            thread::sleep(Duration::from_millis(8));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
-    waveInReset(hwi);
-    for h in &mut headers {
-        waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+    unsafe {
+        waveInReset(hwi);
+        for h in &mut headers {
+            waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+        }
+        waveInClose(hwi);
     }
-    waveInClose(hwi);
 
     if let Some(ws) = active_ws.take() {
-        ws.close_clean();
+        ws.close_or_abort();
     }
     if let Some(rh) = recv_handle.take() {
         let _ = rh.join();
     }
 
-    CoUninitialize();
+    unsafe { CoUninitialize() };
 
     if let Some(err) = loop_err {
         Err(err)
@@ -1108,7 +1735,7 @@ unsafe fn run_mic_and_screen_loop(
 }
 
 #[cfg(windows)]
-fn send_audio_chunk(ws: &WinHttpWs, pcm: &[u8]) -> Result<(), String> {
+fn send_audio_chunk(ws: &AsyncWinHttpWs, pcm: &[u8]) -> Result<(), String> {
     let msg = json!({
         "realtimeInput": {
             "audio": {
@@ -1121,7 +1748,12 @@ fn send_audio_chunk(ws: &WinHttpWs, pcm: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn send_video_frame(ws: &WinHttpWs, jpeg: &[u8]) -> Result<(), String> {
+fn send_audio_stream_end(ws: &AsyncWinHttpWs) -> Result<(), String> {
+    ws.send_text(&json!({ "realtimeInput": { "audioStreamEnd": true } }).to_string())
+}
+
+#[cfg(windows)]
+fn send_video_frame(ws: &AsyncWinHttpWs, jpeg: &[u8]) -> Result<(), String> {
     let msg = json!({
         "realtimeInput": {
             "video": {
@@ -1134,7 +1766,7 @@ fn send_video_frame(ws: &WinHttpWs, jpeg: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-unsafe fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
+fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
     use windows_sys::Win32::Media::Audio::{
         waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
         waveOutWrite, HWAVEOUT, WAVEFORMATEX, WAVEHDR,
@@ -1158,7 +1790,8 @@ unsafe fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
     };
 
     let mut hwo: HWAVEOUT = std::ptr::null_mut();
-    if waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 || hwo.is_null() {
+    let opened = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == 0 };
+    if !opened || hwo.is_null() {
         return;
     }
 
@@ -1200,37 +1833,51 @@ unsafe fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
                     continue;
                 }
                 let mut boxed_buf = pcm.into_boxed_slice();
-                let mut hdr: WAVEHDR = std::mem::zeroed();
+                let mut hdr: WAVEHDR = unsafe { std::mem::zeroed() };
                 hdr.lpData = boxed_buf.as_mut_ptr();
                 hdr.dwBufferLength = boxed_buf.len() as u32;
                 let mut boxed_hdr = Box::new(hdr);
-                if waveOutPrepareHeader(
-                    hwo,
-                    boxed_hdr.as_mut(),
-                    std::mem::size_of::<WAVEHDR>() as u32,
-                ) == 0
-                {
-                    if waveOutWrite(
+                let queued = unsafe {
+                    if waveOutPrepareHeader(
                         hwo,
                         boxed_hdr.as_mut(),
                         std::mem::size_of::<WAVEHDR>() as u32,
                     ) == 0
                     {
-                        PLAYBACK_ACTIVE.store(true, Ordering::Release);
-                        in_flight.push_back((boxed_hdr, boxed_buf));
-                    } else {
-                        waveOutUnprepareHeader(
+                        if waveOutWrite(
                             hwo,
                             boxed_hdr.as_mut(),
                             std::mem::size_of::<WAVEHDR>() as u32,
-                        );
+                        ) == 0
+                        {
+                            true
+                        } else {
+                            waveOutUnprepareHeader(
+                                hwo,
+                                boxed_hdr.as_mut(),
+                                std::mem::size_of::<WAVEHDR>() as u32,
+                            );
+                            false
+                        }
+                    } else {
+                        false
                     }
+                };
+                if queued {
+                    PLAYBACK_ACTIVE.store(true, Ordering::Release);
+                    in_flight.push_back((boxed_hdr, boxed_buf));
                 }
             }
             Ok(AudioOutCmd::Flush) => {
-                waveOutReset(hwo);
-                while let Some((mut h, _)) = in_flight.pop_front() {
-                    waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+                unsafe {
+                    waveOutReset(hwo);
+                    while let Some((mut h, _)) = in_flight.pop_front() {
+                        waveOutUnprepareHeader(
+                            hwo,
+                            h.as_mut(),
+                            std::mem::size_of::<WAVEHDR>() as u32,
+                        );
+                    }
                 }
                 PLAYBACK_ACTIVE.store(false, Ordering::Release);
                 PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
@@ -1244,13 +1891,15 @@ unsafe fn run_waveout_player(rx: mpsc::Receiver<AudioOutCmd>) {
         }
     }
 
-    waveOutReset(hwo);
-    while let Some((mut h, _)) = in_flight.pop_front() {
-        waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+    unsafe {
+        waveOutReset(hwo);
+        while let Some((mut h, _)) = in_flight.pop_front() {
+            waveOutUnprepareHeader(hwo, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+        }
+        waveOutClose(hwo);
     }
     PLAYBACK_ACTIVE.store(false, Ordering::Release);
     PLAYBACK_END_EPOCH_MS.store(now_epoch_ms(), Ordering::Release);
-    waveOutClose(hwo);
 }
 
 #[cfg(windows)]
@@ -1280,112 +1929,114 @@ unsafe fn capture_active_monitor_jpeg(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let mut pt = POINT { x: 0, y: 0 };
-    let mon = if GetCursorPos(&mut pt) != 0 {
-        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-    } else if fallback_hwnd != 0 {
-        MonitorFromWindow(fallback_hwnd as HWND, MONITOR_DEFAULTTONEAREST)
-    } else {
-        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
-    };
-    let mut mi: MONITORINFO = std::mem::zeroed();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if GetMonitorInfoW(mon, &mut mi) == 0 {
-        return None;
-    }
-
-    let rc = mi.rcMonitor;
-    let src_w = rc.right - rc.left;
-    let src_h = rc.bottom - rc.top;
-    if src_w <= 0 || src_h <= 0 {
-        return None;
-    }
-
-    let (dst_w, dst_h) = if src_w > SCREEN_MAX_WIDTH {
-        let h = ((src_h as i64 * SCREEN_MAX_WIDTH as i64) / src_w as i64).max(1) as i32;
-        (SCREEN_MAX_WIDTH, h)
-    } else {
-        (src_w, src_h)
-    };
-
-    let screen_dc = GetDC(std::ptr::null_mut());
-    if screen_dc.is_null() {
-        return None;
-    }
-    let mem_dc = CreateCompatibleDC(screen_dc);
-    let bmp = CreateCompatibleBitmap(screen_dc, dst_w, dst_h);
-    if mem_dc.is_null() || bmp.is_null() {
-        if !bmp.is_null() {
-            DeleteObject(bmp);
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        let mon = if GetCursorPos(&mut pt) != 0 {
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else if fallback_hwnd != 0 {
+            MonitorFromWindow(fallback_hwnd as HWND, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
         }
-        if !mem_dc.is_null() {
-            DeleteDC(mem_dc);
+
+        let rc = mi.rcMonitor;
+        let src_w = rc.right - rc.left;
+        let src_h = rc.bottom - rc.top;
+        if src_w <= 0 || src_h <= 0 {
+            return None;
         }
-        ReleaseDC(std::ptr::null_mut(), screen_dc);
-        return None;
-    }
 
-    let old_bmp = SelectObject(mem_dc, bmp);
-    SetStretchBltMode(mem_dc, HALFTONE as i32);
-    SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
-    let blit_ok = StretchBlt(
-        mem_dc,
-        0,
-        0,
-        dst_w,
-        dst_h,
-        screen_dc,
-        rc.left,
-        rc.top,
-        src_w,
-        src_h,
-        SRCCOPY,
-    ) != 0;
+        let (dst_w, dst_h) = if src_w > SCREEN_MAX_WIDTH {
+            let h = ((src_h as i64 * SCREEN_MAX_WIDTH as i64) / src_w as i64).max(1) as i32;
+            (SCREEN_MAX_WIDTH, h)
+        } else {
+            (src_w, src_h)
+        };
 
-    let stride = ((dst_w * 3 + 3) & !3) as usize;
-    let mut pixels = vec![0u8; stride * dst_h as usize];
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: dst_w,
-        biHeight: -dst_h, // Top-down scanlines for WIC WritePixels.
-        biPlanes: 1,
-        biBitCount: 24,
-        biCompression: BI_RGB,
-        biSizeImage: pixels.len() as u32,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateCompatibleBitmap(screen_dc, dst_w, dst_h);
+        if mem_dc.is_null() || bmp.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            if !mem_dc.is_null() {
+                DeleteDC(mem_dc);
+            }
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
 
-    let got_bits = blit_ok
-        && GetDIBits(
+        let old_bmp = SelectObject(mem_dc, bmp);
+        SetStretchBltMode(mem_dc, HALFTONE as i32);
+        SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
+        let blit_ok = StretchBlt(
             mem_dc,
-            bmp,
             0,
-            dst_h as u32,
-            pixels.as_mut_ptr().cast(),
-            &mut bmi,
-            DIB_RGB_COLORS,
+            0,
+            dst_w,
+            dst_h,
+            screen_dc,
+            rc.left,
+            rc.top,
+            src_w,
+            src_h,
+            SRCCOPY,
         ) != 0;
 
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(mem_dc);
-    ReleaseDC(std::ptr::null_mut(), screen_dc);
+        let stride = ((dst_w * 3 + 3) & !3) as usize;
+        let mut pixels = vec![0u8; stride * dst_h as usize];
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: dst_w,
+            biHeight: -dst_h, // Top-down scanlines for WIC WritePixels.
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB,
+            biSizeImage: pixels.len() as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
 
-    if !got_bits {
-        return None;
+        let got_bits = blit_ok
+            && GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                dst_h as u32,
+                pixels.as_mut_ptr().cast(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            ) != 0;
+
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if !got_bits {
+            return None;
+        }
+
+        let hash = sampled_fnv1a_64(&pixels);
+        if !force_send && hash == prev_hash {
+            return None;
+        }
+
+        let jpeg = encode_bgr24_to_jpeg(dst_w as u32, dst_h as u32, stride as u32, &pixels)?;
+        Some((jpeg, hash))
     }
-
-    let hash = sampled_fnv1a_64(&pixels);
-    if !force_send && hash == prev_hash {
-        return None;
-    }
-
-    let jpeg = encode_bgr24_to_jpeg(dst_w as u32, dst_h as u32, stride as u32, &pixels)?;
-    Some((jpeg, hash))
 }
 
 #[cfg(windows)]
@@ -1406,46 +2057,48 @@ unsafe fn encode_bgr24_to_jpeg(
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    let factory: IWICImagingFactory =
-        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let stream = CreateStreamOnHGlobal(HGLOBAL::default(), BOOL(1)).ok()?;
-    let encoder = factory
-        .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
-        .ok()?;
-    encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), BOOL(1)).ok()?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+            .ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
 
-    let mut frame: Option<IWICBitmapFrameEncode> = None;
-    encoder
-        .CreateNewFrame(&mut frame, std::ptr::null_mut())
-        .ok()?;
-    let frame = frame?;
-    frame.Initialize(None).ok()?;
-    frame.SetSize(width, height).ok()?;
-    let mut pf = GUID_WICPixelFormat24bppBGR;
-    frame.SetPixelFormat(&mut pf).ok()?;
-    frame.WritePixels(height, stride, pixels).ok()?;
-    frame.Commit().ok()?;
-    encoder.Commit().ok()?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(width, height).ok()?;
+        let mut pf = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut pf).ok()?;
+        frame.WritePixels(height, stride, pixels).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
 
-    let hglobal = GetHGlobalFromStream(&stream).ok()?;
-    let raw_size = GlobalSize(hglobal.0);
-    if raw_size < 4 {
-        return None;
+        let hglobal = GetHGlobalFromStream(&stream).ok()?;
+        let raw_size = GlobalSize(hglobal.0);
+        if raw_size < 4 {
+            return None;
+        }
+        let ptr = GlobalLock(hglobal.0) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr, raw_size);
+        // Trim any HGLOBAL heap-alignment padding past the JPEG EOI marker (FF D9).
+        let end = slice
+            .windows(2)
+            .rposition(|w| w == [0xFF, 0xD9])
+            .map(|idx| idx + 2)
+            .unwrap_or(raw_size);
+        let out = slice[..end].to_vec();
+        GlobalUnlock(hglobal.0);
+        Some(out)
     }
-    let ptr = GlobalLock(hglobal.0) as *const u8;
-    if ptr.is_null() {
-        return None;
-    }
-    let slice = std::slice::from_raw_parts(ptr, raw_size);
-    // Trim any HGLOBAL heap-alignment padding past the JPEG EOI marker (FF D9).
-    let end = slice
-        .windows(2)
-        .rposition(|w| w == [0xFF, 0xD9])
-        .map(|idx| idx + 2)
-        .unwrap_or(raw_size);
-    let out = slice[..end].to_vec();
-    GlobalUnlock(hglobal.0);
-    Some(out)
 }
 
 #[cfg(windows)]
@@ -1509,7 +2162,7 @@ fn store_preview_cache(model: &str, voice: &str, pcm: Vec<u8>) {
 
 #[cfg(windows)]
 fn play_preview_pcm_async(pcm: Vec<u8>, my_gen: u64) {
-    thread::spawn(move || unsafe {
+    thread::spawn(move || {
         use windows_sys::Win32::Media::Audio::{
             waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
             waveOutWrite, HWAVEOUT, WAVEFORMATEX, WAVEHDR,
@@ -1534,44 +2187,46 @@ fn play_preview_pcm_async(pcm: Vec<u8>, my_gen: u64) {
             wBitsPerSample: OUT_BITS_PER_SAMPLE,
             cbSize: 0,
         };
-        let mut hwo: HWAVEOUT = std::ptr::null_mut();
-        if waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 || hwo.is_null() {
-            return;
-        }
-        let mut buf = pcm.into_boxed_slice();
-        let mut hdr: WAVEHDR = std::mem::zeroed();
-        hdr.lpData = buf.as_mut_ptr();
-        hdr.dwBufferLength = buf.len() as u32;
-        let mut boxed_hdr = Box::new(hdr);
-        if waveOutPrepareHeader(
-            hwo,
-            boxed_hdr.as_mut(),
-            std::mem::size_of::<WAVEHDR>() as u32,
-        ) == 0
-            && waveOutWrite(
+        unsafe {
+            let mut hwo: HWAVEOUT = std::ptr::null_mut();
+            if waveOutOpen(&mut hwo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 || hwo.is_null() {
+                return;
+            }
+            let mut buf = pcm.into_boxed_slice();
+            let mut hdr: WAVEHDR = std::mem::zeroed();
+            hdr.lpData = buf.as_mut_ptr();
+            hdr.dwBufferLength = buf.len() as u32;
+            let mut boxed_hdr = Box::new(hdr);
+            if waveOutPrepareHeader(
                 hwo,
                 boxed_hdr.as_mut(),
                 std::mem::size_of::<WAVEHDR>() as u32,
             ) == 0
-        {
-            loop {
-                let hdr_ptr: *const WAVEHDR = &*boxed_hdr;
-                let done = (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags))
-                    & WHDR_DONE)
-                    != 0;
-                if done || PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
-                    break;
+                && waveOutWrite(
+                    hwo,
+                    boxed_hdr.as_mut(),
+                    std::mem::size_of::<WAVEHDR>() as u32,
+                ) == 0
+            {
+                loop {
+                    let hdr_ptr: *const WAVEHDR = &*boxed_hdr;
+                    let done = (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags))
+                        & WHDR_DONE)
+                        != 0;
+                    if done || PREVIEW_GEN.load(Ordering::Acquire) != my_gen || is_active() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                thread::sleep(Duration::from_millis(20));
+                waveOutReset(hwo);
+                waveOutUnprepareHeader(
+                    hwo,
+                    boxed_hdr.as_mut(),
+                    std::mem::size_of::<WAVEHDR>() as u32,
+                );
             }
-            waveOutReset(hwo);
-            waveOutUnprepareHeader(
-                hwo,
-                boxed_hdr.as_mut(),
-                std::mem::size_of::<WAVEHDR>() as u32,
-            );
+            waveOutClose(hwo);
         }
-        waveOutClose(hwo);
     });
 }
 
