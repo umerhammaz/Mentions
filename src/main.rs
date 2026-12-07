@@ -50,7 +50,8 @@ fn main() {
 
     let state = Arc::new(Mutex::new(AppState::load()));
     let (port, paste_retention) = {
-        let s = state.lock().unwrap();
+        let mut s = state.lock().unwrap();
+        s.record_installed_version(updated_from.as_deref());
         store::sync_autostart(s.settings.autostart);
         (s.settings.port, s.settings.paste_file_retention_hours)
     };

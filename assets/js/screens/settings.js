@@ -3,7 +3,7 @@ import { state, set, tokenClear } from "../store.js";
 import { request, ApiError, getPort, setPort, probeHealth } from "../api.js";
 import { route } from "../router.js";
 import { toast, confirmDialog } from "../ui.js";
-import { announce, formatDate } from "../a11y.js";
+import { announce, formatDate, formatDateTime } from "../a11y.js";
 
 const DOWNLOAD_URL = "https://github.com/umerhammaz/Mentions/releases/latest/download/mentions-daemon.exe";
 const TRANSLATE_SHORTCUT_PRESETS = [
@@ -1771,11 +1771,27 @@ const screen = {
     ]);
 
     const versionStatusSlot = h("span", { class: "t-caption" }, "Checking for updates...");
+    const lastUpdateSlot = h("span", { class: "t-caption" }, "—");
+
+    function renderLastUpdate(info) {
+      const ver = (info?.lastUpdatedVersion || settings?.lastUpdatedVersion || "").replace(/^v/i, "");
+      const from = (info?.lastUpdatedFrom || settings?.lastUpdatedFrom || "").replace(/^v/i, "");
+      const at = info?.lastUpdatedAt || settings?.lastUpdatedAt || "";
+      const when = formatDateTime(at);
+      if (!ver && !when) {
+        lastUpdateSlot.textContent = "—";
+        return;
+      }
+      const verText = from && ver && from !== ver ? `v${from} → v${ver}` : (ver ? `v${ver}` : "");
+      lastUpdateSlot.textContent = [verText, when].filter(Boolean).join(" · ");
+    }
+    renderLastUpdate(state.health?.update);
 
     card("diagnostics", "Diagnostics", () => [
       h("dl", { style: { display: "grid", gridTemplateColumns: "max-content 1fr", gap: "var(--space-2) var(--space-5)", fontSize: "var(--fs-label)", alignItems: "center" } },
         dt("App version"), dd(state.health?.daemonVersion || "—"),
         dt("Update status"), dd(versionStatusSlot),
+        dt("Last update"), dd(lastUpdateSlot),
         dt("API version"), dd(state.health?.apiVersion || "—"),
         dt("Hook active"), dd(state.health?.hookActive ? "Yes" : "No"),
         dt("State"), dd(state.health?.state || "—")
@@ -1827,6 +1843,7 @@ const screen = {
       versionStatusSlot.textContent = "Checking for updates...";
       try {
         const upd = await request("/api/update/check", { method: "POST", timeout: 15000 });
+        renderLastUpdate(upd);
         const latestTag = (upd?.availableVersion || "").replace(/^v/, "");
         const current = (state.health?.daemonVersion || "").replace(/^v/, "");
         if (upd?.installing) {

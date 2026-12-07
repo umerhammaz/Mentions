@@ -118,7 +118,8 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         let auth_header = header_value(&req, "authorization");
         let s = state.lock().unwrap();
         let is_authed = s.is_valid_token(auth_header.as_deref());
-        let upd = crate::updater::status_json();
+        let mut upd = crate::updater::status_json();
+        attach_last_update(&mut upd, &s.settings);
         let _ = send_json(
             req,
             200,
@@ -1058,9 +1059,13 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
 
     if path == "/api/update/check" && *req.method() == Method::Post {
         let auto = state.lock().unwrap().settings.auto_update;
-        let status = crate::updater::check_now_sync();
+        let mut status = crate::updater::check_now_sync();
         if auto && status.get("availableVersion").and_then(|v| v.as_str()).is_some() {
             crate::updater::trigger_install();
+        }
+        {
+            let s = state.lock().unwrap();
+            attach_last_update(&mut status, &s.settings);
         }
         let _ = send_json(req, 200, &origin, Some(status));
         return;
@@ -1068,7 +1073,12 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
 
     if path == "/api/update/install" && *req.method() == Method::Post {
         crate::updater::trigger_install();
-        let _ = send_json(req, 200, &origin, Some(crate::updater::status_json()));
+        let mut status = crate::updater::status_json();
+        {
+            let s = state.lock().unwrap();
+            attach_last_update(&mut status, &s.settings);
+        }
+        let _ = send_json(req, 200, &origin, Some(status));
         return;
     }
 
@@ -1216,6 +1226,20 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
     }
 
     let _ = send_json(req, 404, &origin, Some(json!({ "code": "E_NOT_FOUND" })));
+}
+
+fn attach_last_update(val: &mut Value, settings: &store::Settings) {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(ref v) = settings.last_updated_version {
+            obj.insert("lastUpdatedVersion".to_string(), json!(v));
+        }
+        if let Some(ref f) = settings.last_updated_from {
+            obj.insert("lastUpdatedFrom".to_string(), json!(f));
+        }
+        if let Some(ref t) = settings.last_updated_at {
+            obj.insert("lastUpdatedAt".to_string(), json!(t));
+        }
+    }
 }
 
 fn shortcut_conflict<'a>(candidate: &str, others: &[(&str, &'a str)]) -> Option<&'a str> {

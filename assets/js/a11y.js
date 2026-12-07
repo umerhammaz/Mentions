@@ -75,6 +75,12 @@ export function formatDate(iso) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(d);
 }
 
+export function formatDateTime(iso) {
+  const d = parseTimestamp(iso);
+  if (!d) return "";
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(d);
+}
+
 export function formatNum(n) {
   return numFmt.format(n);
 }

@@ -195,6 +195,12 @@ pub struct Settings {
     pub paste_file_fallback: String,
     #[serde(rename = "pasteFileRetentionHours", default = "default_paste_file_retention_hours")]
     pub paste_file_retention_hours: u32,
+    #[serde(rename = "lastUpdatedVersion", default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_version: Option<String>,
+    #[serde(rename = "lastUpdatedFrom", default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_from: Option<String>,
+    #[serde(rename = "lastUpdatedAt", default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_at: Option<String>,
 }
 
 fn default_suggest_popup() -> bool {
@@ -372,6 +378,9 @@ impl Default for Settings {
             paste_file_shortcut: default_paste_file_shortcut(),
             paste_file_fallback: default_paste_file_fallback(),
             paste_file_retention_hours: default_paste_file_retention_hours(),
+            last_updated_version: None,
+            last_updated_from: None,
+            last_updated_at: None,
         }
     }
 }
@@ -658,6 +667,35 @@ impl AppState {
         cvar.notify_all();
     }
 
+    pub fn record_installed_version(&mut self, updated_from: Option<&str>) {
+        let current = env!("CARGO_PKG_VERSION");
+        let explicit_from = updated_from
+            .map(|s| s.trim().trim_start_matches(['v', 'V']))
+            .filter(|s| !s.is_empty() && *s != current);
+        let version_changed = self.settings.last_updated_version.as_deref() != Some(current);
+        if explicit_from.is_none() && !version_changed && self.settings.last_updated_at.is_some() {
+            return;
+        }
+        if let Some(from) = explicit_from {
+            self.settings.last_updated_from = Some(from.to_string());
+            self.settings.last_updated_at = Some(iso_now());
+        } else {
+            if let Some(prev) = self
+                .settings
+                .last_updated_version
+                .clone()
+                .filter(|p| !p.is_empty() && p != current)
+            {
+                self.settings.last_updated_from = Some(prev);
+            }
+            if version_changed || self.settings.last_updated_at.is_none() {
+                self.settings.last_updated_at = Some(exe_modified_iso().unwrap_or_else(iso_now));
+            }
+        }
+        self.settings.last_updated_version = Some(current.to_string());
+        self.save_settings();
+    }
+
     pub fn save_settings(&self) {
         atomic_write_json(&self.data_dir.join("settings.json"), &self.settings);
     }
@@ -826,6 +864,19 @@ pub fn now_secs() -> u64 {
 pub fn iso_now() -> String {
     let secs = now_secs();
     format!("{}Z", secs)
+}
+
+fn exe_modified_iso() -> Option<String> {
+    let secs = std::env::current_exe()
+        .ok()?
+        .metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(format!("{}Z", secs))
 }
 
 pub fn new_id() -> String {
