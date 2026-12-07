@@ -799,7 +799,7 @@ fn run_sound_worker(rx: mpsc::Receiver<SoundCmd>) {
 
     let wait_done_then_close =
         |hwo: &mut Option<HWAVEOUT>, active: &mut Option<(Box<WAVEHDR>, Box<[u8]>)>| {
-            if let Some((ref hdr, _)) = active {
+            if let Some((hdr, _)) = active.as_ref() {
                 for _ in 0..20 {
                     let hdr_ptr: *const WAVEHDR = &**hdr;
                     let done = unsafe {
