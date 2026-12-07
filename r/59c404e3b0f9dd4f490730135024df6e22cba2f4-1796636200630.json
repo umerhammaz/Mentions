@@ -1,0 +1,84 @@
+{
+  "v": 2,
+  "id": "zc_mxd2t0rb_qkmc",
+  "sid": "s_mxd0feog_inop",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796636200630,
+  "sha": "59c404e3b0f9dd4f490730135024df6e22cba2f4",
+  "branch": "main",
+  "delivery": "direct",
+  "msgSubj": "feat(sync): Synchronized 6 file(s) across 1 prompt turn(s)",
+  "msgHash": "4b45d78a05ee04ed",
+  "files": [
+    [
+      "src/sound.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/live_chat.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/hook.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/voice.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/suggest.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/injector.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 6,
+    "add": 0,
+    "mod": 6,
+    "del": 0,
+    "src": {
+      "ai": 6
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 0,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 8721,
+  "hash": "b5bb8a59eefa557e"
+}
