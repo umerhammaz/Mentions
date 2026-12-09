@@ -24,6 +24,7 @@ const QUIET_OKAY_DBFS: f32 = -36.0;
 const HUM_BAND_RATIO_MIN: f32 = 0.30;
 const DOWNGRADE_STREAK: u8 = 4; // ~400ms sustained
 const UPGRADE_STREAK: u8 = 8; // ~800ms clean
+const MIN_TRACK_WINDOW: usize = 12; // 1.2s sliding minimum detects constant unbroken noise
 
 pub const DOT_BGR_GOOD: u32 = 0x0066_D98A;
 pub const DOT_BGR_OKAY: u32 = 0x003B_B5F5;
@@ -317,6 +318,10 @@ pub struct MicAnalyzer {
     hpf_prev_out: f32,
     band: VoiceBandBiquad,
     noise_rms: f32,
+    noise_calibrated: bool,
+    min_window: [f32; MIN_TRACK_WINDOW],
+    min_pos: usize,
+    min_filled: bool,
     speech_rms: f32,
     speech_band_ema: f32,
     clip_pct_ema: f32,
@@ -352,14 +357,19 @@ impl MicAnalyzer {
         } else {
             String::new()
         };
+        let min_rms = min_speech_rms.max(20) as f32;
         Self {
             meta,
-            min_speech_rms: min_speech_rms.max(20) as f32,
+            min_speech_rms: min_rms,
             hpf_alpha,
             hpf_prev_in: 0.0,
             hpf_prev_out: 0.0,
             band: VoiceBandBiquad::new_16k(),
-            noise_rms: 0.0,
+            noise_rms: (min_rms * 0.45).max(20.0),
+            noise_calibrated: false,
+            min_window: [f32::MAX; MIN_TRACK_WINDOW],
+            min_pos: 0,
+            min_filled: false,
             speech_rms: 0.0,
             speech_band_ema: 1.0,
             clip_pct_ema: 0.0,
@@ -449,8 +459,22 @@ impl MicAnalyzer {
             self.silent_frames = 0;
         }
 
-        if self.noise_rms <= 0.0 {
-            self.noise_rms = hpf_rms.max(1.0);
+        self.min_window[self.min_pos] = hpf_rms;
+        self.min_pos += 1;
+        if self.min_pos >= MIN_TRACK_WINDOW {
+            self.min_pos = 0;
+            self.min_filled = true;
+        }
+        if self.min_filled && !hw_silent {
+            let rolling_min = self
+                .min_window
+                .iter()
+                .copied()
+                .fold(f32::MAX, f32::min);
+            if rolling_min.is_finite() && rolling_min > self.noise_rms {
+                self.noise_rms = (self.noise_rms * 0.5 + rolling_min * 0.5).max(1.0);
+                self.noise_calibrated = true;
+            }
         }
 
         // Speech gate uses both user floor and adaptive margin above rolling noise floor.
@@ -467,14 +491,18 @@ impl MicAnalyzer {
                 self.speech_rms * 0.72 + hpf_rms * 0.28
             };
             self.speech_band_ema = self.speech_band_ema * 0.75 + frame_band_ratio * 0.25;
-            // Very slow upward drift during speech prevents noise-floor lock-in.
             if hpf_rms < self.noise_rms {
                 self.noise_rms = self.noise_rms * 0.8 + hpf_rms * 0.2;
             }
         } else if !hw_silent {
-            // Asymmetric minimum-statistics tracker: fast down, gradual up on steady room noise.
-            let rate = if hpf_rms < self.noise_rms { 0.35 } else { 0.06 };
-            self.noise_rms = (self.noise_rms * (1.0 - rate) + hpf_rms * rate).max(1.0);
+            if !self.noise_calibrated {
+                self.noise_rms = hpf_rms.max(1.0);
+                self.noise_calibrated = true;
+            } else {
+                // Asymmetric minimum-statistics tracker: fast down, gradual up on steady room noise.
+                let rate = if hpf_rms < self.noise_rms { 0.35 } else { 0.06 };
+                self.noise_rms = (self.noise_rms * (1.0 - rate) + hpf_rms * rate).max(1.0);
+            }
         }
 
         self.clip_pct_ema = if clip_pct > self.clip_pct_ema {
@@ -520,8 +548,8 @@ impl MicAnalyzer {
             0.0
         };
 
-        // Heavy 50/60 Hz hum or non-vocal rumble dominating the input.
-        if raw_rms > 600.0 && hpf_rms < raw_rms * 0.45 && frame_band_ratio < HUM_BAND_RATIO_MIN {
+        // Heavy 50/60 Hz hum, DC bias, or non-vocal rumble dominating the input.
+        if raw_rms > 600.0 && frame_band_ratio < HUM_BAND_RATIO_MIN {
             return (MicGrade::Poor, "Hum", false);
         }
 
@@ -1410,7 +1438,7 @@ mod tests {
     fn high_noise_floor_with_buried_speech_scores_poor() {
         let mut az = MicAnalyzer::new(MicDeviceMeta::default(), 140);
         let mut snap = MicQualitySnapshot::default();
-        for _ in 0..8 {
+        for _ in 0..18 {
             let mut noise = synth_sine_pcm(1_200.0, 4_000.0, 0.0, 1600);
             snap = az.process_chunk(&mut noise, false, false);
         }
