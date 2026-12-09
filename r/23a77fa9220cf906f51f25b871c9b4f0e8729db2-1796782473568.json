@@ -1,0 +1,133 @@
+{
+  "v": 2,
+  "id": "zc_mxfhw5rj_7o1n",
+  "sid": "s_mxfhw5rh_heo9",
+  "repo": "umerhammaz/mentions",
+  "ts": 1796782473568,
+  "sha": "23a77fa9220cf906f51f25b871c9b4f0e8729db2",
+  "branch": "main",
+  "delivery": "direct",
+  "msgSubj": "feat(sync): Synchronized 13 file(s) across 1 prompt turn(s)",
+  "msgHash": "2d351f5e79b8415a",
+  "files": [
+    [
+      "src/mic.rs",
+      "a",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/injector.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/hook.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/suggest.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/translate.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/voice.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/live_chat.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/main.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/store.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "src/server.rs",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/editor.js",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      "assets/js/screens/settings.js",
+      "m",
+      "ai",
+      1,
+      0
+    ],
+    [
+      ".github/workflows/release.yml",
+      "m",
+      "ai",
+      1,
+      0
+    ]
+  ],
+  "sum": {
+    "files": 13,
+    "add": 1,
+    "mod": 12,
+    "del": 0,
+    "src": {
+      "ai": 13
+    }
+  },
+  "warn": {
+    "quarantine": 0,
+    "halluc": 0,
+    "secret": 0,
+    "runtime": 0,
+    "override": false
+  },
+  "safety": {
+    "canary": "8/8",
+    "vault": "persistent"
+  },
+  "base": {
+    "gen": 1,
+    "anc": "T",
+    "race": 0
+  },
+  "verify": 1,
+  "ms": 12418,
+  "hash": "8858e3faeb57497f"
+}
