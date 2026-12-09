@@ -3,6 +3,8 @@ use crate::translate::{self, ParsedShortcut};
 #[cfg(windows)]
 use crate::injector;
 #[cfg(windows)]
+use crate::mic::{self, MicGrade, MIC_CHUNK_BYTES};
+#[cfg(windows)]
 use crate::server::base64_encode;
 #[cfg(windows)]
 use crate::sound::{self, Cue};
@@ -35,15 +37,9 @@ const MAX_CUSTOM_PROMPT_CHARS: usize = 2_000;
 pub(crate) const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
 
 #[cfg(windows)]
-const SAMPLE_RATE: u32 = 16_000;
+const CHUNK_BYTES: usize = MIC_CHUNK_BYTES;
 #[cfg(windows)]
-const CHANNELS: u16 = 1;
-#[cfg(windows)]
-const BITS_PER_SAMPLE: u16 = 16;
-#[cfg(windows)]
-const CHUNK_BYTES: usize = 3_200; // 100ms @ 16kHz 16-bit mono
-#[cfg(windows)]
-const RING_BUFFERS: usize = 4;
+const CAPTURE_QUEUE_CAP: usize = 25; // 2.5s bounded decoupling between mic and WS sender
 #[cfg(windows)]
 const MIN_RECORD_BYTES: usize = 8_000; // 250ms minimum speech window
 #[cfg(windows)]
@@ -116,6 +112,7 @@ struct VoiceConfig {
     silence_rms: u32,
     tail_pad_ms: u32,
     pause_media: bool,
+    device_id: Option<String>,
 }
 
 #[cfg(windows)]
@@ -335,6 +332,7 @@ fn read_voice_config() -> VoiceConfig {
             silence_rms: 140,
             tail_pad_ms: 180,
             pause_media: true,
+            device_id: None,
         };
     };
     let s = cell.lock().unwrap();
@@ -370,6 +368,14 @@ fn read_voice_config() -> VoiceConfig {
             .clamp(MIN_SILENCE_RMS, MAX_SILENCE_RMS),
         tail_pad_ms: s.settings.voice_tail_pad_ms.min(MAX_TAIL_PAD_MS),
         pause_media: s.settings.voice_pause_media,
+        device_id: {
+            let trimmed = s.settings.voice_device_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        },
     }
 }
 
@@ -399,15 +405,21 @@ fn abort_active_ws() {
         return;
     };
     let handles: Vec<isize> = cell
-        .lock()
+        .try_lock()
         .ok()
         .map(|mut g| g.drain(..).collect())
         .unwrap_or_default();
-    for raw in handles {
-        unsafe {
-            WinHttpCloseHandle(raw as *mut core::ffi::c_void);
-        }
+    if handles.is_empty() {
+        return;
     }
+    // Close WinHTTP handles off the WH_KEYBOARD_LL hook thread so global typing never stalls.
+    thread::spawn(move || {
+        for raw in handles {
+            unsafe {
+                WinHttpCloseHandle(raw as *mut core::ffi::c_void);
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -977,6 +989,21 @@ impl Drop for BusyGuard {
 
 #[cfg(windows)]
 unsafe fn run_voice_worker(pair: Arc<(Mutex<Option<VoiceJob>>, Condvar)>) {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+
+    let _ = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    struct ComReset;
+    impl Drop for ComReset {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+    let _com = ComReset;
+
     let (lock, cvar) = &*pair;
     loop {
         let job = {
@@ -1002,7 +1029,7 @@ unsafe fn run_voice_worker(pair: Arc<(Mutex<Option<VoiceJob>>, Condvar)>) {
 #[cfg(windows)]
 unsafe fn handle_voice_job(job: VoiceJob) {
     let cfg = read_voice_config();
-    let probe = suggest::probe_focused_selection(job.target_hwnd, job.last_click);
+    let probe = suggest::probe_focused_selection(job.target_hwnd, job.last_click, false);
     let expected_focus_hwnd = injector::focused_window_for(job.target_hwnd);
 
     if probe.is_password {
@@ -1235,64 +1262,18 @@ unsafe fn capture_and_translate_segments(
     anchor: Option<(i32, i32, i32)>,
     first_ws_rx: mpsc::Receiver<Result<WinHttpWs, String>>,
 ) -> Result<Option<(String, String, bool)>, String> {
-    use windows_sys::Win32::Media::Audio::{
-        waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
-        waveInUnprepareHeader, HWAVEIN, WAVEFORMATEX, WAVEHDR,
-    };
+    // Play start cue before opening capture to avoid BT HFP/WinMM render-capture collision.
+    sound::play(Cue::VoiceStart);
 
-    const WAVE_MAPPER: u32 = u32::MAX;
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WHDR_DONE: u32 = 0x0000_0001;
-    const CALLBACK_NULL: u32 = 0;
-
-    let fmt = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM,
-        nChannels: CHANNELS,
-        nSamplesPerSec: SAMPLE_RATE,
-        nAvgBytesPerSec: SAMPLE_RATE * (CHANNELS as u32) * (BITS_PER_SAMPLE as u32 / 8),
-        nBlockAlign: CHANNELS * (BITS_PER_SAMPLE / 8),
-        wBitsPerSample: BITS_PER_SAMPLE,
-        cbSize: 0,
-    };
-
-    let mut hwi: HWAVEIN = std::ptr::null_mut();
-    if waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 || hwi.is_null() {
-        return Err("No microphone available".to_string());
-    }
-
-    let mut buffers: Vec<Box<[u8]>> = (0..RING_BUFFERS)
-        .map(|_| vec![0u8; CHUNK_BYTES].into_boxed_slice())
-        .collect();
-    let mut headers: Vec<Box<WAVEHDR>> = Vec::with_capacity(RING_BUFFERS);
-    for buf in &mut buffers {
-        let mut hdr: WAVEHDR = std::mem::zeroed();
-        hdr.lpData = buf.as_mut_ptr();
-        hdr.dwBufferLength = CHUNK_BYTES as u32;
-        let mut boxed = Box::new(hdr);
-        if waveInPrepareHeader(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) != 0
-            || waveInAddBuffer(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) != 0
-        {
-            waveInReset(hwi);
-            for h in &mut headers {
-                waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-            }
-            waveInClose(hwi);
-            return Err("Failed to start microphone".to_string());
-        }
-        headers.push(boxed);
-    }
-
-    if waveInStart(hwi) != 0 {
-        waveInReset(hwi);
-        for h in &mut headers {
-            waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-        }
-        waveInClose(hwi);
-        return Err("Failed to start microphone".to_string());
-    }
+    let capture_stop = Arc::new(AtomicBool::new(false));
+    let (mic_rx, capture_handle) = mic::start_capture(
+        cfg.device_id.clone(),
+        cfg.silence_rms,
+        CAPTURE_QUEUE_CAP,
+        Arc::clone(&capture_stop),
+    )?;
 
     RECORDING.store(true, Ordering::Release);
-    sound::play(Cue::VoiceStart);
 
     let wait_for_idle = cfg.thinking_level != "minimal";
     let (seg_tx, seg_rx) = mpsc::channel::<(usize, Result<(String, String), String>)>();
@@ -1309,9 +1290,8 @@ unsafe fn capture_and_translate_segments(
     let mut seg_any_speech = false;
     let mut seg_silent_run: usize = 0;
     let mut total_silent_run: usize = 0;
-    let mut showed_listening = false;
+    let mut last_pill_quality: Option<(MicGrade, String)> = None;
     let mut stop_at: Option<Instant> = None;
-    let mut next_buf_idx: usize = 0;
     let session_started = Instant::now();
 
     loop {
@@ -1343,36 +1323,43 @@ unsafe fn capture_and_translate_segments(
             stop_at = Some(Instant::now());
         }
 
-        let hdr = &mut headers[next_buf_idx];
-        let hdr_ptr: *const WAVEHDR = &**hdr;
-        let ready =
-            (std::ptr::read_unaligned(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0;
-        std::sync::atomic::fence(Ordering::Acquire);
-        if ready {
-            let n = (hdr.dwBytesRecorded as usize).min(CHUNK_BYTES);
-            if n > 0 {
-                if !showed_listening && cfg.show_feedback {
-                    showed_listening = true;
-                    suggest::show_translate_pill(
-                        "● Listening...",
-                        job.target_hwnd,
-                        job.last_click,
-                        anchor,
-                        0,
-                    );
+        match mic_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(frame) => {
+                if cfg.show_feedback {
+                    let prev_ref = last_pill_quality.as_ref().map(|(g, r)| (*g, r.as_str()));
+                    if mic::should_refresh_pill(prev_ref, &frame.quality) {
+                        let label = if seg_idx > 0 {
+                            format!("Listening · p{} · {}", seg_idx + 1, frame.quality.pill_badge())
+                        } else {
+                            format!("Listening · {}", frame.quality.pill_badge())
+                        };
+                        suggest::show_voice_pill(
+                            &label,
+                            frame.quality.grade.dot_bgr(),
+                            job.target_hwnd,
+                            job.last_click,
+                            anchor,
+                            0,
+                        );
+                        last_pill_quality = Some((frame.quality.grade, frame.quality.reason.clone()));
+                    }
                 }
 
-                let chunk = buffers[next_buf_idx][..n].to_vec();
+                // Discard cue-bleed frames completely so chime audio never leaks into pre_roll.
+                if sound::is_cue_bleed_window() && !seg_any_speech {
+                    continue;
+                }
+
+                let chunk = frame.pcm;
+                let n = chunk.len();
                 total_recorded_bytes += n;
 
-                // Ignore RMS spike during our own start-cue playback so speakers don't false-trigger.
-                let is_speech = !(sound::is_cue_bleed_window() && !seg_any_speech)
-                    && pcm16_rms(&chunk) >= cfg.silence_rms as f32;
-                if is_speech {
+                if frame.is_speech {
+                    let resuming_after_trim = seg_any_speech && seg_silent_run > MAX_SILENCE_CHUNKS;
                     total_silent_run = 0;
                     seg_silent_run = 0;
                     seg_speech_bytes += n;
-                    if !seg_any_speech {
+                    if !seg_any_speech || resuming_after_trim {
                         seg_any_speech = true;
                         for pre in pre_roll.drain(..) {
                             if pending_bytes + pre.len() <= MAX_PENDING_BYTES {
@@ -1380,21 +1367,28 @@ unsafe fn capture_and_translate_segments(
                                 pending_chunks.push(pre);
                             }
                         }
+                    } else {
+                        pre_roll.clear();
                     }
-                    if pending_bytes + chunk.len() <= MAX_PENDING_BYTES {
-                        pending_bytes += chunk.len();
+                    if pending_bytes + n <= MAX_PENDING_BYTES {
+                        pending_bytes += n;
                         pending_chunks.push(chunk);
                     }
                 } else {
                     total_silent_run += 1;
                     if seg_any_speech {
                         seg_silent_run += 1;
-                        // Keep short pauses + 200ms tail; drop prolonged dead air to save 65K TPM.
                         if seg_silent_run <= MAX_SILENCE_CHUNKS
-                            && pending_bytes + chunk.len() <= MAX_PENDING_BYTES
+                            && pending_bytes + n <= MAX_PENDING_BYTES
                         {
-                            pending_bytes += chunk.len();
+                            pending_bytes += n;
                             pending_chunks.push(chunk);
+                        } else {
+                            // Keep rolling 200ms pre-roll during long mid-utterance pauses so next word onset isn't clipped.
+                            if pre_roll.len() >= 2 {
+                                pre_roll.remove(0);
+                            }
+                            pre_roll.push(chunk);
                         }
                     } else {
                         if pre_roll.len() >= 2 {
@@ -1403,63 +1397,50 @@ unsafe fn capture_and_translate_segments(
                         pre_roll.push(chunk);
                     }
                 }
-            }
 
-            hdr.dwFlags &= !WHDR_DONE;
-            hdr.dwBytesRecorded = 0;
-            let _ = waveInAddBuffer(hwi, hdr.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-            next_buf_idx = (next_buf_idx + 1) % RING_BUFFERS;
-
-            if seg_any_speech {
-                if let Some(ws) = ws_opt.as_mut() {
-                    if let Err(e) = flush_audio_chunks(ws, &mut pending_chunks) {
-                        ws_err = Some(e);
-                        break;
+                if seg_any_speech {
+                    if let Some(ws) = ws_opt.as_mut() {
+                        if let Err(e) = flush_audio_chunks(ws, &mut pending_chunks) {
+                            ws_err = Some(e);
+                            break;
+                        }
+                        pending_bytes = 0;
                     }
-                    pending_bytes = 0;
                 }
-            }
 
-            // Two-stage silence-aware auto-split keeps mic open continuously without cutting mid-word.
-            let should_split = stop_at.is_none()
-                && seg_any_speech
-                && seg_idx + 1 < MAX_SEGMENTS
-                && (seg_speech_bytes >= HARD_SPLIT_SPEECH_BYTES
-                    || (seg_speech_bytes >= BREATH_SPLIT_SPEECH_BYTES
-                        && seg_silent_run >= BREATH_SILENCE_CHUNKS)
-                    || (seg_speech_bytes >= SOFT_SPLIT_SPEECH_BYTES
-                        && seg_silent_run >= MAX_SILENCE_CHUNKS));
-            if should_split {
-                spawn_segment_finisher(
-                    seg_idx,
-                    ws_opt.take(),
-                    ws_rx.take(),
-                    ws_err.take(),
-                    std::mem::take(&mut pending_chunks),
-                    job.id,
-                    wait_for_idle,
-                    seg_tx.clone(),
-                );
-                in_flight += 1;
-                seg_idx += 1;
-                seg_speech_bytes = 0;
-                seg_any_speech = false;
-                seg_silent_run = 0;
-                pending_bytes = 0;
-                pre_roll.clear();
-                ws_rx = Some(spawn_ws_connect(api_key.to_string(), cfg.clone(), job.id));
-                if cfg.show_feedback {
-                    suggest::show_translate_pill(
-                        &format!("● Listening · part {}", seg_idx + 1),
-                        job.target_hwnd,
-                        job.last_click,
-                        anchor,
-                        0,
+                // Two-stage silence-aware auto-split keeps mic open continuously without cutting mid-word.
+                let should_split = stop_at.is_none()
+                    && seg_any_speech
+                    && seg_idx + 1 < MAX_SEGMENTS
+                    && (seg_speech_bytes >= HARD_SPLIT_SPEECH_BYTES
+                        || (seg_speech_bytes >= BREATH_SPLIT_SPEECH_BYTES
+                            && seg_silent_run >= BREATH_SILENCE_CHUNKS)
+                        || (seg_speech_bytes >= SOFT_SPLIT_SPEECH_BYTES
+                            && seg_silent_run >= MAX_SILENCE_CHUNKS));
+                if should_split {
+                    spawn_segment_finisher(
+                        seg_idx,
+                        ws_opt.take(),
+                        ws_rx.take(),
+                        ws_err.take(),
+                        std::mem::take(&mut pending_chunks),
+                        job.id,
+                        wait_for_idle,
+                        seg_tx.clone(),
                     );
+                    in_flight += 1;
+                    seg_idx += 1;
+                    seg_speech_bytes = 0;
+                    seg_any_speech = false;
+                    seg_silent_run = 0;
+                    pending_bytes = 0;
+                    pre_roll.clear();
+                    last_pill_quality = None;
+                    ws_rx = Some(spawn_ws_connect(api_key.to_string(), cfg.clone(), job.id));
                 }
             }
-        } else {
-            thread::sleep(Duration::from_millis(10));
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
         if session_started.elapsed().as_secs() >= MAX_SESSION_SECS
@@ -1476,12 +1457,16 @@ unsafe fn capture_and_translate_segments(
     }
 
     RECORDING.store(false, Ordering::Release);
-    sound::play(Cue::VoiceStop);
-    waveInReset(hwi);
-    for h in &mut headers {
-        waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
+    capture_handle.stop_and_join();
+
+    // Drain any final tail chunk flushed by capture_handle on stop so last syllables aren't clipped.
+    while let Ok(frame) = mic_rx.try_recv() {
+        if seg_any_speech && pending_bytes + frame.pcm.len() <= MAX_PENDING_BYTES {
+            pending_bytes += frame.pcm.len();
+            pending_chunks.push(frame.pcm);
+        }
     }
-    waveInClose(hwi);
+    sound::play(Cue::VoiceStop);
 
     if !is_job_current(job.id) {
         if let Some(ws) = ws_opt {
@@ -1614,21 +1599,7 @@ fn flush_audio_chunks(ws: &mut WinHttpWs, pending: &mut Vec<Vec<u8>>) -> Result<
 
 #[cfg(windows)]
 pub(crate) fn pcm16_rms(bytes: &[u8]) -> f32 {
-    if bytes.len() < 2 {
-        return 0.0;
-    }
-    let mut sum_sq: f64 = 0.0;
-    let mut count: usize = 0;
-    for pair in bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([pair[0], pair[1]]) as f64;
-        sum_sq += sample * sample;
-        count += 1;
-    }
-    if count == 0 {
-        0.0
-    } else {
-        (sum_sq / count as f64).sqrt() as f32
-    }
+    mic::pcm16_rms(bytes)
 }
 
 #[cfg(windows)]

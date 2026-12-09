@@ -175,6 +175,8 @@ pub struct Settings {
     pub voice_tail_pad_ms: u32,
     #[serde(rename = "voicePauseMedia", default = "default_voice_pause_media")]
     pub voice_pause_media: bool,
+    #[serde(rename = "voiceDeviceId", default)]
+    pub voice_device_id: String,
     #[serde(rename = "liveChatEnabled", default = "default_live_chat_enabled")]
     pub live_chat_enabled: bool,
     #[serde(rename = "liveChatShortcut", default = "default_live_chat_shortcut")]
@@ -392,6 +394,7 @@ impl Default for Settings {
             voice_silence_rms: default_voice_silence_rms(),
             voice_tail_pad_ms: default_voice_tail_pad_ms(),
             voice_pause_media: default_voice_pause_media(),
+            voice_device_id: String::new(),
             live_chat_enabled: default_live_chat_enabled(),
             live_chat_shortcut: default_live_chat_shortcut(),
             live_chat_screen_shortcut: default_live_chat_screen_shortcut(),

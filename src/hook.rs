@@ -859,8 +859,12 @@ fn run_windows_ear_loop() {
                     t.last_click = Some((cur_hwnd, pt.x, pt.y));
                 }
             });
-            suggest::hide_popup();
-            suggest::hide_translate_overlay();
+            if suggest::is_popup_visible() {
+                suggest::hide_popup();
+            }
+            if suggest::is_translate_overlay_active() {
+                suggest::hide_translate_overlay();
+            }
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }

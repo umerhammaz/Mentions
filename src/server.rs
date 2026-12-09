@@ -132,6 +132,7 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         });
         if is_authed {
             payload["liveAudio"] = crate::live_chat::diagnostics_json();
+            payload["micQuality"] = crate::mic::latest_quality_json();
         }
         let _ = send_json(req, 200, &origin, Some(payload));
         return;
@@ -850,6 +851,12 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
         if let Some(pm) = body.get("voicePauseMedia").and_then(|v| v.as_bool()) {
             s.settings.voice_pause_media = pm;
         }
+        if let Some(dev_id) = body.get("voiceDeviceId").and_then(|v| v.as_str()) {
+            let trimmed = dev_id.trim();
+            if trimmed.len() <= 256 {
+                s.settings.voice_device_id = trimmed.to_string();
+            }
+        }
         if let Some(le) = body.get("liveChatEnabled").and_then(|v| v.as_bool()) {
             s.settings.live_chat_enabled = le;
             if !le {
@@ -1212,6 +1219,52 @@ fn handle_request(mut req: Request, state: Arc<Mutex<AppState>>, ws_hub: WsHub) 
                     500,
                     &origin,
                     Some(json!({ "code": "E_INTERNAL", "message": msg })),
+                );
+            }
+        }
+        return;
+    }
+
+    if path == "/api/voice/devices" && *req.method() == Method::Get {
+        let devices: Vec<Value> = crate::mic::list_input_devices()
+            .into_iter()
+            .map(|d| d.to_json())
+            .collect();
+        let _ = send_json(req, 200, &origin, Some(json!({ "devices": devices })));
+        return;
+    }
+
+    if path == "/api/voice/mic-check" && *req.method() == Method::Post {
+        let body = read_json_body(&mut req).unwrap_or_else(|| json!({}));
+        let (default_dev, min_rms) = {
+            let s = state.lock().unwrap();
+            (s.settings.voice_device_id.clone(), s.settings.voice_silence_rms)
+        };
+        let requested_dev = body
+            .get("deviceId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or(default_dev);
+        let dev_opt = if requested_dev.is_empty() {
+            None
+        } else {
+            Some(requested_dev)
+        };
+        match crate::mic::test_mic_quality_sync(dev_opt.as_deref(), min_rms) {
+            Ok(result) => {
+                let _ = send_json(req, 200, &origin, Some(result));
+            }
+            Err(msg) => {
+                let status = if msg.starts_with("Stop active") || msg.contains("already running") {
+                    409
+                } else {
+                    502
+                };
+                let _ = send_json(
+                    req,
+                    status,
+                    &origin,
+                    Some(json!({ "code": "E_MIC", "message": msg })),
                 );
             }
         }

@@ -1067,7 +1067,7 @@ unsafe fn process_translate_job(job: TranslateJob) {
     }
 
     let focus_hwnd = injector::focused_window_for(job.target_hwnd);
-    let probe = suggest::probe_focused_selection(job.target_hwnd, job.last_click);
+    let probe = suggest::probe_focused_selection(job.target_hwnd, job.last_click, true);
     if probe.is_password {
         sound::play(Cue::Error);
         if show_feedback {

@@ -3,6 +3,7 @@
 mod hook;
 mod injector;
 mod live_chat;
+mod mic;
 mod paste_file;
 mod server;
 mod sound;

@@ -1,4 +1,4 @@
-import { h } from "../dom.js";
+import { h, useIcon } from "../dom.js";
 import { state, set, tokenClear } from "../store.js";
 import { request, ApiError, getPort, setPort, probeHealth } from "../api.js";
 import { route } from "../router.js";
@@ -242,6 +242,7 @@ const screen = {
         voiceMode: "smart",
         voiceShowFeedback: true,
         voicePauseMedia: true,
+        voiceDeviceId: "",
         voiceApiKeySet: false,
         ...VOICE_ADVANCED_DEFAULTS,
         liveChatEnabled: true,
@@ -902,6 +903,86 @@ const screen = {
         )
       );
 
+      const curDevId = settings.voiceDeviceId || "";
+      const micSelect = h("select", {
+        class: "input",
+        "aria-label": "Microphone input device",
+        style: { width: "auto", maxWidth: "280px" },
+        onchange: async (e) => {
+          const val = e.target.value;
+          settings.voiceDeviceId = val;
+          await save({ voiceDeviceId: val }, "voice", status);
+        },
+      }, h("option", { value: "", selected: !curDevId }, "System default microphone"));
+
+      const micChipHost = h("span");
+      const micDetail = h(
+        "span",
+        { class: "t-caption", role: "status" },
+        "Speak for 2.5s to verify level, background noise, clipping, and Bluetooth HFP (100% local, zero API usage)."
+      );
+
+      function renderMicVerdict(res) {
+        if (!res || !res.grade) return;
+        const tone = res.grade === "good" ? "success" : res.grade === "okay" ? "warning" : "danger";
+        const icon = res.grade === "good" ? "status-ok" : "status-warn";
+        const text = res.reason ? `${res.label} · ${res.reason}` : res.label;
+        micChipHost.replaceChildren(
+          h("span", { class: `chip chip--${tone}` }, useIcon(icon, "sm"), text)
+        );
+        const parts = [];
+        if (res.deviceName) parts.push(res.deviceName);
+        if (res.speechDetected && Number.isFinite(res.snrDb)) parts.push(`SNR ${res.snrDb} dB`);
+        if (Number.isFinite(res.noiseDbfs)) parts.push(`Noise ${res.noiseDbfs} dBFS`);
+        if (res.clippingPct > 0.1) parts.push(`Clip ${res.clippingPct}%`);
+        if (res.dropouts > 0) parts.push(`${res.dropouts} drops`);
+        micDetail.textContent = `${parts.join(" · ")}${parts.length ? " — " : ""}${res.hint || ""}`;
+      }
+
+      if (state.health?.micQuality?.deviceName) {
+        renderMicVerdict(state.health.micQuality);
+      }
+
+      const testMicBtn = h("button", {
+        class: "btn btn--sm",
+        type: "button",
+        onClick: async () => {
+          testMicBtn.disabled = true;
+          testMicBtn.textContent = "Listening (2.5s)...";
+          micDetail.textContent = "Speak naturally into your microphone...";
+          try {
+            const res = await request("/api/voice/mic-check", {
+              method: "POST",
+              timeout: 8000,
+              body: { deviceId: micSelect.value || "" },
+            });
+            renderMicVerdict(res);
+          } catch (err) {
+            micChipHost.replaceChildren();
+            micDetail.textContent = err instanceof ApiError && err.message
+              ? err.message
+              : "Couldn't test microphone quality.";
+          } finally {
+            testMicBtn.disabled = false;
+            testMicBtn.textContent = "Test mic quality";
+          }
+        },
+      }, "Test mic quality");
+
+      request("/api/voice/devices", { timeout: 3000 }).then((res) => {
+        if (!micSelect.isConnected || !Array.isArray(res?.devices)) return;
+        const selected = settings.voiceDeviceId || "";
+        const opts = [h("option", { value: "", selected: !selected }, "System default microphone")];
+        for (const d of res.devices) {
+          const flags = [];
+          if (d.isBtHfp) flags.push("BT HFP");
+          if (d.muted) flags.push("Muted");
+          const suffix = flags.length ? ` (${flags.join(", ")})` : "";
+          opts.push(h("option", { value: d.id, selected: d.id === selected }, `${d.name}${suffix}`));
+        }
+        micSelect.replaceChildren(...opts);
+      }).catch(() => {});
+
       return [
         h("div", { class: "settings__row" },
           h("div", { class: "settings__row-text" },
@@ -923,6 +1004,19 @@ const screen = {
             saveKeyBtn,
             clearKeyBtn,
             testVoiceBtn
+          )
+        ),
+        h("div", { class: "settings__row settings__row--stack" },
+          h("div", { class: "settings__row-text" },
+            h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", flexWrap: "wrap" } },
+              h("span", { class: "t-body" }, "Microphone & quality"),
+              micChipHost
+            ),
+            micDetail
+          ),
+          h("div", { class: "settings__field-row" },
+            micSelect,
+            testMicBtn
           )
         ),
         h("div", { class: "settings__row" },

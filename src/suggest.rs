@@ -48,6 +48,7 @@ enum TranslateOverlayReq {
     },
     Pill {
         text: String,
+        dot_bgr: Option<u32>,
         target_hwnd: isize,
         last_click: Option<(isize, i32, i32)>,
         anchor: Option<(i32, i32, i32)>,
@@ -68,6 +69,7 @@ struct ActiveTranslateOverlay {
     is_popup: bool,
     badge: String,
     text: String,
+    dot_bgr: Option<u32>,
     replace_action: Option<TranslatePopupAction>,
     copy_btn: windows_sys::Win32::Foundation::RECT,
     replace_btn: windows_sys::Win32::Foundation::RECT,
@@ -81,6 +83,7 @@ static TRANSLATE_HWND: AtomicIsize = AtomicIsize::new(0);
 static LIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 static LIVE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static TRANSLATE_POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
+static TRANSLATE_OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 static PENDING: OnceLock<Mutex<Option<SuggestRequest>>> = OnceLock::new();
@@ -94,9 +97,10 @@ static TRANSLATE_ACTIVE: OnceLock<Mutex<Option<ActiveTranslateOverlay>>> = OnceL
 static TRANSLATE_DELAYED: OnceLock<Mutex<Option<(u64, isize, Option<(isize, i32, i32)>, Option<(i32, i32, i32)>)>>> =
     OnceLock::new();
 #[cfg(windows)]
-static LIVE_PENDING: OnceLock<Mutex<Option<Option<(String, bool, isize, u32)>>>> = OnceLock::new();
+static LIVE_PENDING: OnceLock<Mutex<Option<Option<(String, bool, Option<u32>, isize, u32)>>>> =
+    OnceLock::new();
 #[cfg(windows)]
-static LIVE_ACTIVE: OnceLock<Mutex<Option<(String, bool)>>> = OnceLock::new();
+static LIVE_ACTIVE: OnceLock<Mutex<Option<(String, bool, Option<u32>)>>> = OnceLock::new();
 
 #[cfg(windows)]
 struct ActivePopupState {
@@ -135,6 +139,14 @@ pub fn current_word_id() -> u64 {
 
 pub fn is_visible_for(word_id: u64) -> bool {
     word_id != 0 && VISIBLE_WORD_ID.load(Ordering::Acquire) == word_id
+}
+
+pub fn is_popup_visible() -> bool {
+    VISIBLE_WORD_ID.load(Ordering::Acquire) != 0
+}
+
+pub fn is_translate_overlay_active() -> bool {
+    TRANSLATE_OVERLAY_ACTIVE.load(Ordering::Acquire)
 }
 
 #[cfg(windows)]
@@ -272,6 +284,7 @@ pub fn show_translate_loading_delayed(
     last_click: Option<(isize, i32, i32)>,
     anchor: Option<(i32, i32, i32)>,
 ) {
+    TRANSLATE_OVERLAY_ACTIVE.store(true, Ordering::Release);
     post_translate_overlay(TranslateOverlayReq::DelayedLoading {
         job_id,
         target_hwnd,
@@ -298,8 +311,30 @@ pub fn show_translate_pill(
     anchor: Option<(i32, i32, i32)>,
     auto_hide_ms: u32,
 ) {
+    TRANSLATE_OVERLAY_ACTIVE.store(true, Ordering::Release);
     post_translate_overlay(TranslateOverlayReq::Pill {
         text: text.to_string(),
+        dot_bgr: None,
+        target_hwnd,
+        last_click,
+        anchor,
+        auto_hide_ms,
+    });
+}
+
+#[cfg(windows)]
+pub fn show_voice_pill(
+    text: &str,
+    dot_bgr: u32,
+    target_hwnd: isize,
+    last_click: Option<(isize, i32, i32)>,
+    anchor: Option<(i32, i32, i32)>,
+    auto_hide_ms: u32,
+) {
+    TRANSLATE_OVERLAY_ACTIVE.store(true, Ordering::Release);
+    post_translate_overlay(TranslateOverlayReq::Pill {
+        text: text.to_string(),
+        dot_bgr: Some(dot_bgr),
         target_hwnd,
         last_click,
         anchor,
@@ -327,6 +362,7 @@ pub fn show_translate_popup(
     anchor: Option<(i32, i32, i32)>,
     replace_action: Option<TranslatePopupAction>,
 ) {
+    TRANSLATE_OVERLAY_ACTIVE.store(true, Ordering::Release);
     post_translate_overlay(TranslateOverlayReq::Popup {
         badge: badge.to_string(),
         text: text.to_string(),
@@ -352,12 +388,14 @@ pub fn show_translate_popup(
 #[cfg(windows)]
 pub fn hide_translate_overlay() {
     TRANSLATE_POPUP_VISIBLE.store(false, Ordering::Release);
+    TRANSLATE_OVERLAY_ACTIVE.store(false, Ordering::Release);
     post_translate_overlay(TranslateOverlayReq::Hide);
 }
 
 #[cfg(not(windows))]
 pub fn hide_translate_overlay() {
     TRANSLATE_POPUP_VISIBLE.store(false, Ordering::Release);
+    TRANSLATE_OVERLAY_ACTIVE.store(false, Ordering::Release);
 }
 
 pub fn is_translate_popup_visible() -> bool {
@@ -366,9 +404,26 @@ pub fn is_translate_popup_visible() -> bool {
 
 #[cfg(windows)]
 pub fn show_live_pill(text: &str, screen_on: bool, target_hwnd: isize, auto_hide_ms: u32) {
+    show_live_pill_with_dot(text, screen_on, None, target_hwnd, auto_hide_ms);
+}
+
+#[cfg(windows)]
+pub fn show_live_pill_with_dot(
+    text: &str,
+    screen_on: bool,
+    dot_bgr: Option<u32>,
+    target_hwnd: isize,
+    auto_hide_ms: u32,
+) {
     let cell = LIVE_PENDING.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = cell.lock() {
-        *g = Some(Some((text.to_string(), screen_on, target_hwnd, auto_hide_ms)));
+        *g = Some(Some((
+            text.to_string(),
+            screen_on,
+            dot_bgr,
+            target_hwnd,
+            auto_hide_ms,
+        )));
     }
     let hwnd = LIVE_HWND.load(Ordering::Acquire);
     if hwnd != 0 {
@@ -465,8 +520,8 @@ pub fn handle_translate_popup_key(_vk: u32) -> bool {
 
 #[cfg(windows)]
 pub fn is_cursor_inside_popup() -> bool {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
 
     let popup = POPUP_HWND.load(Ordering::Acquire);
     let tr_popup = TRANSLATE_HWND.load(Ordering::Acquire);
@@ -477,15 +532,23 @@ pub fn is_cursor_inside_popup() -> bool {
     if !suggest_open && !translate_open && !live_open {
         return false;
     }
+    // Check our own popup rects directly so WH_MOUSE_LL never sends cross-process WM_NCHITTEST.
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut pt) == 0 {
             return false;
         }
-        let under = WindowFromPoint(pt) as isize;
-        (suggest_open && under == popup)
-            || (translate_open && under == tr_popup)
-            || (live_open && under == live_pill)
+        let hit = |h: isize| -> bool {
+            let mut rc: RECT = std::mem::zeroed();
+            GetWindowRect(h as HWND, &mut rc) != 0
+                && pt.x >= rc.left
+                && pt.x < rc.right
+                && pt.y >= rc.top
+                && pt.y < rc.bottom
+        };
+        (suggest_open && hit(popup))
+            || (translate_open && hit(tr_popup))
+            || (live_open && hit(live_pill))
     }
 }
 
@@ -1027,6 +1090,7 @@ unsafe fn run_popup_loop() {
                 if wparam == TIMER_TRANSLATE_AUTOHIDE {
                     KillTimer(hwnd, TIMER_TRANSLATE_AUTOHIDE);
                     TRANSLATE_POPUP_VISIBLE.store(false, Ordering::Release);
+                    TRANSLATE_OVERLAY_ACTIVE.store(false, Ordering::Release);
                     if let Some(cell) = TRANSLATE_ACTIVE.get() {
                         if let Ok(mut g) = cell.lock() {
                             *g = None;
@@ -1040,7 +1104,15 @@ unsafe fn run_popup_loop() {
                         .and_then(|c| c.lock().ok().and_then(|mut g| g.take()));
                     if let Some((job_id, target_hwnd, last_click, anchor)) = delayed {
                         if crate::translate::is_job_current(job_id) && crate::translate::is_busy() {
-                            show_pill_now(hwnd, "Translating...", target_hwnd, last_click, anchor, 0);
+                            show_pill_now(
+                                hwnd,
+                                "Translating...",
+                                None,
+                                target_hwnd,
+                                last_click,
+                                anchor,
+                                0,
+                            );
                         }
                     }
                 }
@@ -1067,6 +1139,7 @@ unsafe fn run_popup_loop() {
     unsafe fn show_pill_now(
         hwnd: HWND,
         text: &str,
+        dot_bgr: Option<u32>,
         target_hwnd: isize,
         last_click: Option<(isize, i32, i32)>,
         anchor: Option<(i32, i32, i32)>,
@@ -1074,10 +1147,10 @@ unsafe fn run_popup_loop() {
     ) {
         KillTimer(hwnd, TIMER_TRANSLATE_AUTOHIDE);
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let pad_x = (12 * dpi) / 96;
+        let extra_dot = if dot_bgr.is_some() { 18 } else { 0 };
         let height = (28 * dpi) / 96;
-        let est_w = (((text.chars().count() as i32) * 7 + 28) * dpi) / 96;
-        let width = est_w.clamp((110 * dpi) / 96, (340 * dpi) / 96);
+        let est_w = (((text.chars().count() as i32) * 7 + 28 + extra_dot) * dpi) / 96;
+        let width = est_w.clamp((110 * dpi) / 96, (360 * dpi) / 96);
 
         let resolved = anchor.or_else(|| unsafe { locate_caret_anchor(target_hwnd, last_click) });
         let (ax, ay_top, ay_bottom) = resolved.unwrap_or((140, 140, 160));
@@ -1089,6 +1162,7 @@ unsafe fn run_popup_loop() {
                     is_popup: false,
                     badge: String::new(),
                     text: text.to_string(),
+                    dot_bgr,
                     replace_action: None,
                     copy_btn: RECT { left: 0, top: 0, right: 0, bottom: 0 },
                     replace_btn: RECT { left: 0, top: 0, right: 0, bottom: 0 },
@@ -1096,8 +1170,8 @@ unsafe fn run_popup_loop() {
                 });
             }
         }
-        let _ = pad_x;
         TRANSLATE_POPUP_VISIBLE.store(false, Ordering::Release);
+        TRANSLATE_OVERLAY_ACTIVE.store(true, Ordering::Release);
         InvalidateRect(hwnd, std::ptr::null(), 0);
         SetWindowPos(
             hwnd,
@@ -1132,6 +1206,7 @@ unsafe fn run_popup_loop() {
         match req {
             TranslateOverlayReq::Hide => {
                 TRANSLATE_POPUP_VISIBLE.store(false, Ordering::Release);
+                TRANSLATE_OVERLAY_ACTIVE.store(false, Ordering::Release);
                 if let Some(cell) = TRANSLATE_ACTIVE.get() {
                     if let Ok(mut g) = cell.lock() {
                         *g = None;
@@ -1154,12 +1229,21 @@ unsafe fn run_popup_loop() {
             }
             TranslateOverlayReq::Pill {
                 text,
+                dot_bgr,
                 target_hwnd,
                 last_click,
                 anchor,
                 auto_hide_ms,
             } => {
-                show_pill_now(hwnd, &text, target_hwnd, last_click, anchor, auto_hide_ms);
+                show_pill_now(
+                    hwnd,
+                    &text,
+                    dot_bgr,
+                    target_hwnd,
+                    last_click,
+                    anchor,
+                    auto_hide_ms,
+                );
             }
             TranslateOverlayReq::Popup {
                 badge,
@@ -1214,6 +1298,7 @@ unsafe fn run_popup_loop() {
                             is_popup: true,
                             badge,
                             text,
+                            dot_bgr: None,
                             replace_action,
                             copy_btn,
                             replace_btn,
@@ -1306,6 +1391,7 @@ unsafe fn run_popup_loop() {
         };
 
         TRANSLATE_POPUP_VISIBLE.store(false, Ordering::Release);
+        TRANSLATE_OVERLAY_ACTIVE.store(false, Ordering::Release);
         ShowWindow(hwnd, SW_HIDE);
 
         if kind == 1 {
@@ -1337,6 +1423,7 @@ unsafe fn run_popup_loop() {
                         a.is_popup,
                         a.badge.clone(),
                         a.text.clone(),
+                        a.dot_bgr,
                         a.copy_btn,
                         a.replace_btn,
                         a.has_replace_btn,
@@ -1345,7 +1432,7 @@ unsafe fn run_popup_loop() {
             })
         });
 
-        let Some((is_popup, badge, text, copy_btn, replace_btn, has_replace)) = snap else {
+        let Some((is_popup, badge, text, dot_bgr, copy_btn, replace_btn, has_replace)) = snap else {
             EndPaint(hwnd, &ps);
             return;
         };
@@ -1403,12 +1490,29 @@ unsafe fn run_popup_loop() {
         let old_font = SelectObject(mem_dc, body_font);
 
         if !is_popup {
+            let pad_x = (10 * dpi) / 96;
+            let text_left = if let Some(bgr) = dot_bgr {
+                let dot_size = (8 * dpi) / 96;
+                let dot_rc = RECT {
+                    left: pad_x,
+                    top: (h - dot_size) / 2,
+                    right: pad_x + dot_size,
+                    bottom: (h + dot_size) / 2,
+                };
+                let dot_brush = CreateSolidBrush(bgr);
+                FillRect(mem_dc, &dot_rc, dot_brush);
+                DeleteObject(dot_brush);
+                dot_rc.right + (8 * dpi) / 96
+            } else {
+                pad_x
+            };
             let mut txt_rc = RECT {
-                left: (10 * dpi) / 96,
+                left: text_left,
                 top: 0,
-                right: w - (10 * dpi) / 96,
+                right: w - pad_x,
                 bottom: h,
             };
+            let align = if dot_bgr.is_some() { DT_LEFT } else { DT_CENTER };
             let wide: Vec<u16> = text.encode_utf16().collect();
             SetTextColor(mem_dc, 0x00EC_F0F2);
             DrawTextW(
@@ -1416,7 +1520,7 @@ unsafe fn run_popup_loop() {
                 wide.as_ptr(),
                 wide.len() as i32,
                 &mut txt_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
         } else {
             let pad = (12 * dpi) / 96;
@@ -1579,7 +1683,7 @@ unsafe fn run_popup_loop() {
             return;
         };
         KillTimer(hwnd, TIMER_LIVE_AUTOHIDE);
-        let Some((text, screen_on, target_hwnd, auto_hide_ms)) = req else {
+        let Some((text, screen_on, dot_bgr, target_hwnd, auto_hide_ms)) = req else {
             LIVE_VISIBLE.store(false, Ordering::Release);
             if let Some(cell) = LIVE_ACTIVE.get() {
                 if let Ok(mut g) = cell.lock() {
@@ -1593,7 +1697,7 @@ unsafe fn run_popup_loop() {
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
         let height = (30 * dpi) / 96;
         let est_w = (((text.chars().count() as i32) * 7 + 40) * dpi) / 96;
-        let width = est_w.clamp((130 * dpi) / 96, (340 * dpi) / 96);
+        let width = est_w.clamp((130 * dpi) / 96, (390 * dpi) / 96);
         let margin = (14 * dpi) / 96;
 
         let mon = if target_hwnd != 0 {
@@ -1614,7 +1718,7 @@ unsafe fn run_popup_loop() {
 
         if let Some(cell) = LIVE_ACTIVE.get() {
             if let Ok(mut g) = cell.lock() {
-                *g = Some((text, screen_on));
+                *g = Some((text, screen_on, dot_bgr));
             }
         }
         LIVE_VISIBLE.store(true, Ordering::Release);
@@ -1642,7 +1746,7 @@ unsafe fn run_popup_loop() {
         let snap = LIVE_ACTIVE
             .get()
             .and_then(|c| c.lock().ok().and_then(|g| g.clone()));
-        let Some((text, screen_on)) = snap else {
+        let Some((text, screen_on, dot_bgr)) = snap else {
             EndPaint(hwnd, &ps);
             return;
         };
@@ -1658,7 +1762,8 @@ unsafe fn run_popup_loop() {
 
         let bg_brush = CreateSolidBrush(0x001E_1F22);
         let border_brush = CreateSolidBrush(if screen_on { 0x003B_8CF5 } else { 0x0041_4448 });
-        let dot_brush = CreateSolidBrush(if screen_on { 0x003B_8CF5 } else { 0x0066_D98A });
+        let dot_color = dot_bgr.unwrap_or(if screen_on { 0x003B_8CF5 } else { 0x0066_D98A });
+        let dot_brush = CreateSolidBrush(dot_color);
         FillRect(mem_dc, &rc, bg_brush);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
@@ -1807,12 +1912,15 @@ unsafe fn locate_caret_anchor(
         fg
     };
 
-    if let Some(a) = locate_msaa_caret(focus_hwnd) {
-        return Some(a);
-    }
+    // Never send MSAA/UIA queries to browsers/Electron while typing, or Chromium flips into slow Accessibility mode.
+    if !injector::is_browser_or_chat_window(target_hwnd) {
+        if let Some(a) = locate_msaa_caret(focus_hwnd) {
+            return Some(a);
+        }
 
-    if let Some(a) = locate_uia_caret() {
-        return Some(a);
+        if let Some(a) = locate_uia_caret() {
+            return Some(a);
+        }
     }
 
     let mut focus_rect: RECT = std::mem::zeroed();
@@ -1841,6 +1949,7 @@ unsafe fn locate_caret_anchor(
 pub unsafe fn probe_focused_selection(
     target_hwnd: isize,
     last_click: Option<(isize, i32, i32)>,
+    allow_browser_uia: bool,
 ) -> FocusSelectionProbe {
     use windows_sys::Win32::Foundation::{HWND, SysFreeString, SysStringLen};
     use windows_sys::Win32::System::Com::SAFEARRAY;
@@ -1902,7 +2011,12 @@ pub unsafe fn probe_focused_selection(
         return out;
     }
 
-    let uia = get_uia_ptr();
+    let is_browser = injector::is_browser_or_chat_window(target_hwnd);
+    let uia = if !is_browser || allow_browser_uia {
+        get_uia_ptr()
+    } else {
+        std::ptr::null_mut()
+    };
     if !uia.is_null() {
         let get_focused: unsafe extern "system" fn(
             *mut core::ffi::c_void,
@@ -2031,21 +2145,23 @@ pub unsafe fn probe_focused_selection(
                                 SafeArrayDestroy(psa);
                             }
 
-                            let get_text: unsafe extern "system" fn(
-                                *mut core::ffi::c_void,
-                                i32,
-                                *mut *const u16,
-                            ) -> i32 = com_fn(range_ptr, 12);
-                            let mut bstr: *const u16 = std::ptr::null();
-                            if get_text(range_ptr, MAX_UIA_SELECTION_CHARS, &mut bstr) >= 0
-                                && !bstr.is_null()
-                            {
-                                let blen = SysStringLen(bstr) as usize;
-                                if blen > 0 {
-                                    let slice = std::slice::from_raw_parts(bstr, blen);
-                                    out.selected_text = Some(String::from_utf16_lossy(slice));
+                            if !is_browser {
+                                let get_text: unsafe extern "system" fn(
+                                    *mut core::ffi::c_void,
+                                    i32,
+                                    *mut *const u16,
+                                ) -> i32 = com_fn(range_ptr, 12);
+                                let mut bstr: *const u16 = std::ptr::null();
+                                if get_text(range_ptr, MAX_UIA_SELECTION_CHARS, &mut bstr) >= 0
+                                    && !bstr.is_null()
+                                {
+                                    let blen = SysStringLen(bstr) as usize;
+                                    if blen > 0 {
+                                        let slice = std::slice::from_raw_parts(bstr, blen);
+                                        out.selected_text = Some(String::from_utf16_lossy(slice));
+                                    }
+                                    SysFreeString(bstr);
                                 }
-                                SysFreeString(bstr);
                             }
                         }
                     }
@@ -2065,6 +2181,7 @@ pub unsafe fn probe_focused_selection(
 pub fn probe_focused_selection(
     _target_hwnd: isize,
     _last_click: Option<(isize, i32, i32)>,
+    _allow_browser_uia: bool,
 ) -> FocusSelectionProbe {
     FocusSelectionProbe::default()
 }

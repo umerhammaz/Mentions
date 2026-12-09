@@ -9,7 +9,34 @@ const TRIGGER_RE = /^@[a-z0-9_-]{1,31}$/;
 const MAX_TEXT = 65536;
 const FAST_PREVIEW_LIMIT = 4000;
 const MAX_DIFF_CELLS = 120000;
+const META_DEBOUNCE_MS = 140;
+const PREVIEW_DEBOUNCE_MS = 180;
 const MAX_TEXT_LABEL = formatNum(MAX_TEXT);
+
+function countTextStats(str) {
+  const len = str.length;
+  if (len === 0) return { len: 0, lines: 0, words: 0 };
+  let lines = 1;
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (c === 10) {
+      lines++;
+      inWord = false;
+    } else if (c === 13) {
+      lines++;
+      inWord = false;
+      if (i + 1 < len && str.charCodeAt(i + 1) === 10) i++;
+    } else if (c === 32 || c === 9 || c === 11 || c === 12 || c === 160) {
+      inWord = false;
+    } else if (!inWord) {
+      words++;
+      inWord = true;
+    }
+  }
+  return { len, lines, words };
+}
 
 function normalizeTrigger(raw) {
   const cleaned = String(raw || "").trim().replace(/^@+/, "").toLowerCase();
@@ -150,7 +177,8 @@ export async function renderEditor({ root, params }, { mode }) {
   let isFullScreen = false;
   let activeTab = "write";
   let showFullPreview = false;
-  let countFrame = 0;
+  let metaTimer = 0;
+  let previewTimer = 0;
   let historyVersions = null;
   let historyLoading = false;
   let historyError = null;
@@ -173,7 +201,9 @@ export async function renderEditor({ root, params }, { mode }) {
   const dirtyBadge = h("span", { class: "editor__dirty", hidden: true }, "Unsaved changes");
   const triggerErrSlot = h("div");
   const textErrSlot = h("div");
-  const hintLine = h("div", { class: "editor__hint" });
+  const hintTrigEl = h("span", { class: "code-token" });
+  const hintTailNode = document.createTextNode("");
+  const hintLine = h("div", { class: "editor__hint" }, "Type ", hintTrigEl, hintTailNode);
   const previewHost = h("div", { class: "preview", hidden: true });
   const syncPreviewCue = bindScrollCue(previewHost);
   const historyHost = h("div", { class: "history", hidden: true });
@@ -441,31 +471,33 @@ export async function renderEditor({ root, params }, { mode }) {
 
   function updateLiveMeta() {
     const val = textArea.value;
-    const len = val.length;
-    const lines = val ? val.split(/\r\n|\r|\n/).length : 0;
-    const words = val.trim() ? val.trim().split(/\s+/).length : 0;
+    const { len, lines, words } = countTextStats(val);
     statsLabel.textContent = `Lines: ${formatNum(lines)} · Words: ${formatNum(words)} · Chars: ${formatNum(len)} / ${MAX_TEXT_LABEL}`;
     statsLabel.style.color = len > MAX_TEXT ? "var(--danger)" : len > 55000 ? "var(--warning)" : "var(--on-surface-variant)";
 
     const trig = normalizeTrigger(draft.trigger);
     const term = terminatorName();
-    hintLine.replaceChildren(
-      "Type ",
-      h("span", { class: "code-token" }, trig === "@" ? "@trigger" : trig),
-      ` + ${term} → pastes ${formatNum(lines)} ${lines === 1 ? "line" : "lines"} (${formatNum(len)} chars)`
-    );
-    if (activeTab === "split") {
-      draft.text = val;
-      renderPreviewNow();
-    }
+    const nextTrig = trig === "@" ? "@trigger" : trig;
+    if (hintTrigEl.textContent !== nextTrig) hintTrigEl.textContent = nextTrig;
+    hintTailNode.nodeValue = ` + ${term} → pastes ${formatNum(lines)} ${lines === 1 ? "line" : "lines"} (${formatNum(len)} chars)`;
   }
 
   function scheduleMetaUpdate() {
-    if (countFrame) return;
-    countFrame = requestAnimationFrame(() => {
-      countFrame = 0;
+    clearTimeout(metaTimer);
+    metaTimer = setTimeout(() => {
+      metaTimer = 0;
       updateLiveMeta();
-    });
+    }, META_DEBOUNCE_MS);
+    if (activeTab === "split") {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => {
+        previewTimer = 0;
+        if (activeTab === "split") {
+          draft.text = textArea.value;
+          renderPreviewNow();
+        }
+      }, PREVIEW_DEBOUNCE_MS);
+    }
   }
 
   async function loadHistory(force = false) {
@@ -900,7 +932,8 @@ export async function renderEditor({ root, params }, { mode }) {
   return {
     title: isNew ? "Create command" : "Edit command",
     unmount() {
-      if (countFrame) cancelAnimationFrame(countFrame);
+      clearTimeout(metaTimer);
+      clearTimeout(previewTimer);
       document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("beforeunload", onBeforeUnload);
       set("ui", { ...state.ui, dirty: false });

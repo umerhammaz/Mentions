@@ -2,6 +2,8 @@ use crate::store::AppState;
 #[cfg(windows)]
 use crate::injector;
 #[cfg(windows)]
+use crate::mic::{self, MicGrade};
+#[cfg(windows)]
 use crate::server::{base64_decode, base64_encode};
 #[cfg(windows)]
 use crate::sound::{self, Cue};
@@ -36,15 +38,7 @@ const GEMINI_WS_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 #[cfg(windows)]
-const IN_SAMPLE_RATE: u32 = 16_000;
-#[cfg(windows)]
-const IN_CHANNELS: u16 = 1;
-#[cfg(windows)]
-const IN_BITS_PER_SAMPLE: u16 = 16;
-#[cfg(windows)]
-const IN_CHUNK_BYTES: usize = 3_200; // 100ms @ 16kHz 16-bit mono
-#[cfg(windows)]
-const IN_RING_BUFFERS: usize = 4;
+const CAPTURE_QUEUE_CAP: usize = 25; // 2.5s bounded decoupling between mic and WS/screen loop
 #[cfg(windows)]
 const PREBUFFER_MAX_CHUNKS: usize = 20; // 2s local pre-buffer for zero-wait start
 #[cfg(windows)]
@@ -125,6 +119,7 @@ struct LiveChatConfig {
     echo_safe: bool,
     pause_media: bool,
     screen_max_sec: u32,
+    device_id: Option<String>,
 }
 
 #[cfg(windows)]
@@ -312,6 +307,8 @@ static ACTIVE_WS: OnceLock<Mutex<Option<Arc<AsyncWinHttpWs>>>> = OnceLock::new()
 static AUDIO_OUT_TX: OnceLock<Mutex<Option<mpsc::SyncSender<AudioOutCmd>>>> = OnceLock::new();
 #[cfg(windows)]
 static LAST_REPLY: OnceLock<Mutex<String>> = OnceLock::new();
+#[cfg(windows)]
+static LIVE_MIC_STATUS: OnceLock<Mutex<(MicGrade, String)>> = OnceLock::new();
 static LIVE_DIAG: OnceLock<Mutex<LiveAudioDiagnostics>> = OnceLock::new();
 #[cfg(windows)]
 static PREVIEW_CACHE: OnceLock<Mutex<VecDeque<PreviewCacheEntry>>> = OnceLock::new();
@@ -376,6 +373,7 @@ pub fn diagnostics_json() -> Value {
         "sessionMuted": d.session_muted,
         "sessionVolume": d.session_volume,
         "lastError": d.last_error,
+        "mic": crate::mic::latest_quality_json(),
     })
 }
 
@@ -401,6 +399,7 @@ pub fn start_live_chat_engine(state: Arc<Mutex<AppState>>) {
         let _ = ACTIVE_WS.get_or_init(|| Mutex::new(None));
         let _ = AUDIO_OUT_TX.get_or_init(|| Mutex::new(None));
         let _ = LAST_REPLY.get_or_init(|| Mutex::new(String::new()));
+        let _ = LIVE_MIC_STATUS.get_or_init(|| Mutex::new((MicGrade::Good, String::new())));
         let _ = PREVIEW_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
         let _ = PREVIEW_WS.get_or_init(|| Mutex::new(None));
     }
@@ -426,6 +425,11 @@ pub fn start_session(target_hwnd: isize, with_screen: bool) {
         AUDIO_FLUSH_PENDING.store(false, Ordering::Release);
         AUDIO_STOP_PENDING.store(false, Ordering::Release);
         update_diag(|d| *d = LiveAudioDiagnostics::default());
+        if let Some(cell) = LIVE_MIC_STATUS.get() {
+            if let Ok(mut g) = cell.lock() {
+                *g = (MicGrade::Good, String::new());
+            }
+        }
         dispatch_audio_stop();
         spawn_abort_ws();
         // Close any warm WinMM cue handle immediately so it never collides with BT HFP mic open.
@@ -546,7 +550,7 @@ fn current_pill_phase() -> PillPhase {
 
 #[cfg(windows)]
 fn refresh_pill(screen_on: bool, phase: PillPhase, target_hwnd: isize) {
-    let label = match (screen_on, phase) {
+    let base = match (screen_on, phase) {
         (true, PillPhase::Speaking) => "Live + Screen · Speaking",
         (true, PillPhase::Thinking) => "Live + Screen · Thinking...",
         (true, PillPhase::Listening) => "Live + Screen · Listening",
@@ -554,7 +558,30 @@ fn refresh_pill(screen_on: bool, phase: PillPhase, target_hwnd: isize) {
         (false, PillPhase::Thinking) => "Live · Thinking...",
         (false, PillPhase::Listening) => "Live · Listening",
     };
-    suggest::show_live_pill(label, screen_on, target_hwnd, 0);
+    let (grade, reason) = LIVE_MIC_STATUS
+        .get()
+        .and_then(|c| c.lock().ok().map(|g| g.clone()))
+        .unwrap_or((MicGrade::Good, String::new()));
+    let label = if phase == PillPhase::Listening {
+        if reason.is_empty() {
+            format!("{} · Mic: {}", base, grade.label())
+        } else {
+            format!("{} · Mic: {} ({})", base, grade.label(), reason)
+        }
+    } else if grade == MicGrade::Poor {
+        if reason.is_empty() {
+            format!("{} · Mic: Poor", base)
+        } else {
+            format!("{} · Mic: Poor ({})", base, reason)
+        }
+    } else {
+        base.to_string()
+    };
+    let dot = match grade {
+        MicGrade::Poor | MicGrade::Okay => Some(grade.dot_bgr()),
+        MicGrade::Good => None,
+    };
+    suggest::show_live_pill_with_dot(&label, screen_on, dot, target_hwnd, 0);
 }
 
 #[cfg(windows)]
@@ -592,6 +619,7 @@ fn read_live_config() -> LiveChatConfig {
             echo_safe: true,
             pause_media: true,
             screen_max_sec: 90,
+            device_id: None,
         };
     };
     let s = cell.lock().unwrap();
@@ -621,6 +649,14 @@ fn read_live_config() -> LiveChatConfig {
             .settings
             .live_chat_screen_max_sec
             .clamp(MIN_SCREEN_MAX_SEC, MAX_SCREEN_MAX_SEC),
+        device_id: {
+            let trimmed = s.settings.voice_device_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        },
     }
 }
 
@@ -1646,76 +1682,15 @@ fn run_mic_and_screen_loop(
     reconnect_requested: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
-    use windows_sys::Win32::Media::Audio::{
-        waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
-        waveInUnprepareHeader, HWAVEIN, WAVEFORMATEX, WAVEHDR,
-    };
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let _com = ComGuard::init_mta();
 
-    const WAVE_MAPPER: u32 = u32::MAX;
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WHDR_DONE: u32 = 0x0000_0001;
-    const CALLBACK_NULL: u32 = 0;
-
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-
-    let fmt = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM,
-        nChannels: IN_CHANNELS,
-        nSamplesPerSec: IN_SAMPLE_RATE,
-        nAvgBytesPerSec: IN_SAMPLE_RATE * (IN_CHANNELS as u32) * (IN_BITS_PER_SAMPLE as u32 / 8),
-        nBlockAlign: IN_CHANNELS * (IN_BITS_PER_SAMPLE / 8),
-        wBitsPerSample: IN_BITS_PER_SAMPLE,
-        cbSize: 0,
-    };
-
-    let mut hwi: HWAVEIN = std::ptr::null_mut();
-    let opened = unsafe { waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) == 0 };
-    if !opened || hwi.is_null() {
-        unsafe { CoUninitialize() };
-        return Err("No microphone available".to_string());
-    }
-
-    let mut buffers: Vec<Box<[u8]>> = (0..IN_RING_BUFFERS)
-        .map(|_| vec![0u8; IN_CHUNK_BYTES].into_boxed_slice())
-        .collect();
-    let mut headers: Vec<Box<WAVEHDR>> = Vec::with_capacity(IN_RING_BUFFERS);
-    for buf in &mut buffers {
-        let mut hdr: WAVEHDR = unsafe { std::mem::zeroed() };
-        hdr.lpData = buf.as_mut_ptr();
-        hdr.dwBufferLength = IN_CHUNK_BYTES as u32;
-        let mut boxed = Box::new(hdr);
-        let prep_ok = unsafe {
-            waveInPrepareHeader(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) == 0
-                && waveInAddBuffer(hwi, boxed.as_mut(), std::mem::size_of::<WAVEHDR>() as u32) == 0
-        };
-        if !prep_ok {
-            unsafe {
-                waveInReset(hwi);
-                for h in &mut headers {
-                    waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-                }
-                waveInClose(hwi);
-                CoUninitialize();
-            }
-            return Err("Failed to start microphone".to_string());
-        }
-        headers.push(boxed);
-    }
-
-    if unsafe { waveInStart(hwi) != 0 } {
-        unsafe {
-            waveInReset(hwi);
-            for h in &mut headers {
-                waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-            }
-            waveInClose(hwi);
-            CoUninitialize();
-        }
-        return Err("Failed to start microphone".to_string());
-    }
+    let capture_stop = Arc::new(AtomicBool::new(false));
+    let (mic_rx, capture_handle) = mic::start_capture(
+        cfg.device_id.clone(),
+        cfg.silence_rms,
+        CAPTURE_QUEUE_CAP,
+        Arc::clone(&capture_stop),
+    )?;
 
     // Play start cue through Live Talk's WASAPI output after mic opens so BT HFP settles cleanly.
     let start_cue = if SCREEN_ON.load(Ordering::Acquire) {
@@ -1732,7 +1707,7 @@ fn run_mic_and_screen_loop(
     let mut recv_done = Arc::new(AtomicBool::new(false));
     let mut recv_handle: Option<thread::JoinHandle<()>> = None;
     let mut prebuffer: VecDeque<Vec<u8>> = VecDeque::with_capacity(PREBUFFER_MAX_CHUNKS);
-    let mut next_buf_idx: usize = 0;
+    let mut last_mic_status: Option<(MicGrade, String)> = None;
 
     let mut utterance_active = false;
     let mut silence_chunks: usize = 0;
@@ -1900,18 +1875,8 @@ fn run_mic_and_screen_loop(
             vault_paused = false;
         }
 
-        let hdr = &mut headers[next_buf_idx];
-        let hdr_ptr: *const WAVEHDR = &**hdr;
-        let ready = unsafe {
-            (std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwFlags)) & WHDR_DONE) != 0
-        };
-        std::sync::atomic::fence(Ordering::Acquire);
-
-        if ready {
-            let n = (hdr.dwBytesRecorded as usize).min(IN_CHUNK_BYTES);
-            if n > 0 {
-                let chunk = buffers[next_buf_idx][..n].to_vec();
-
+        match mic_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(frame) => {
                 // Gate mic input during cues and throughout SPEAKING_STATE + hardware drain tail.
                 let echo_guard = cfg.echo_safe || AUTO_ECHO_HOLD.load(Ordering::Acquire);
                 let echo_muted = sound::is_cue_bleed_window()
@@ -1921,6 +1886,24 @@ fn run_mic_and_screen_loop(
                             || now_epoch_ms()
                                 .saturating_sub(PLAYBACK_END_EPOCH_MS.load(Ordering::Acquire))
                                 < ECHO_TAIL_MS));
+
+                if !echo_muted && active_ws.is_some() && !vault_paused {
+                    let prev_ref = last_mic_status.as_ref().map(|(g, r)| (*g, r.as_str()));
+                    if mic::should_refresh_pill(prev_ref, &frame.quality) {
+                        let next_status = (frame.quality.grade, frame.quality.reason.clone());
+                        if let Some(cell) = LIVE_MIC_STATUS.get() {
+                            if let Ok(mut g) = cell.lock() {
+                                *g = next_status.clone();
+                            }
+                        }
+                        last_mic_status = Some(next_status);
+                        refresh_pill(
+                            SCREEN_ON.load(Ordering::Acquire),
+                            current_pill_phase(),
+                            SCREEN_TARGET_HWND.load(Ordering::Acquire),
+                        );
+                    }
+                }
 
                 if !THINKING_STATE.load(Ordering::Acquire) {
                     thinking_since = None;
@@ -1942,7 +1925,7 @@ fn run_mic_and_screen_loop(
                     utterance_active = false;
                     silence_chunks = 0;
                 } else {
-                    let is_speech = voice::pcm16_rms(&chunk) >= cfg.silence_rms as f32;
+                    let is_speech = frame.is_speech;
                     // After audioStreamEnd, withhold ambient silence so we never trigger a self-interrupt.
                     let hold_for_thinking = THINKING_STATE.load(Ordering::Acquire)
                         && (cfg.echo_safe || !is_speech);
@@ -1966,6 +1949,7 @@ fn run_mic_and_screen_loop(
                             silence_chunks += 1;
                         }
 
+                        let chunk = frame.pcm;
                         if let Some(ws) = active_ws.as_ref() {
                             if let Err(e) = send_audio_chunk(ws, &chunk) {
                                 loop_err = Some(e);
@@ -1999,25 +1983,12 @@ fn run_mic_and_screen_loop(
                     }
                 }
             }
-
-            hdr.dwFlags &= !WHDR_DONE;
-            hdr.dwBytesRecorded = 0;
-            unsafe {
-                let _ = waveInAddBuffer(hwi, hdr.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-            }
-            next_buf_idx = (next_buf_idx + 1) % IN_RING_BUFFERS;
-        } else {
-            thread::sleep(Duration::from_millis(10));
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    unsafe {
-        waveInReset(hwi);
-        for h in &mut headers {
-            waveInUnprepareHeader(hwi, h.as_mut(), std::mem::size_of::<WAVEHDR>() as u32);
-        }
-        waveInClose(hwi);
-    }
+    capture_handle.stop_and_join();
 
     if let Some(ws) = active_ws.take() {
         ws.close_or_abort();
@@ -2025,8 +1996,6 @@ fn run_mic_and_screen_loop(
     if let Some(rh) = recv_handle.take() {
         let _ = rh.join();
     }
-
-    unsafe { CoUninitialize() };
 
     if let Some(err) = loop_err {
         Err(err)
